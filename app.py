@@ -11,7 +11,8 @@ from worker import DB, database, run
 
 st.set_page_config(page_title='EUR/USD · 60 s',layout='centered')
 st.title('EUR/USD · 60 s')
-st.caption('6.2 · Solo simulazione · Nessun ordine')
+st.caption('6.3 · Solo simulazione · Nessun ordine')
+st.info("60 s misurati sul server dalla ricezione. La latenza di mercato resta da verificare.")
 external=os.getenv('FX_EXTERNAL')=='1'
 
 
@@ -37,7 +38,7 @@ class Service:
 
 
 @st.cache_resource
-def service(path):
+def service63(path):
     return Service()
 
 
@@ -47,8 +48,8 @@ if not external:
     if not key:
         st.info('Inserisci la chiave esistente per accedere al registro.')
         st.stop()
-    path='data/'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
-    svc=service(path)
+    path='data/rx63-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
+    svc=service63(path)
     if svc.thread and svc.thread.is_alive():
         if st.button('Ferma simulazione'):
             svc.stop.set()
@@ -85,19 +86,24 @@ def dashboard():
     if h:
         st.caption(f'{h[1]} · Connessioni {h[2]} · Prima previsione dopo almeno 61 minuti completi di dati validi.')
     if len(q):
-        lag=q.received-q.ts
-        st.write(f'Età {now-q.ts.iloc[-1]:.1f} s · Ritardo alla ricezione {lag.iloc[-1]:.1f} s')
+        pause=now-q.received.iloc[-1]
+        st.metric('Ultima ricezione',f'{pause:.1f} s fa')
+        if pause>3:
+            st.warning('Flusso in pausa. Nessun nuovo segnale con ricezione oltre 3 s.')
         with st.expander('Qualità negli ultimi 5 minuti'):
-            st.write(f'Ritardo mediano {lag.median():.1f} s · 95° percentile {lag.quantile(.95):.1f} s')
-            st.write(f'Pausa attuale {now-q.received.iloc[-1]:.1f} s · Intervallo mediano {q.received.diff().median():.1f} s')
-            st.write(f'Prezzi entro 3 s {lag.between(0,3).mean():.1%}')
+            gaps=q.received.diff()
+            st.write(f'{len(q)} messaggi · {int(q.price.diff().iloc[1:].ne(0).sum())} variazioni di prezzo')
+            if len(q)>1:
+                st.write(f'Intervallo mediano {gaps.median():.1f} s · Pausa massima {gaps.max():.1f} s')
+            st.write(f'Orari al minuto esatto {q.ts.mod(60).eq(0).mean():.1%}')
+            st.caption("Gli orari al minuto non permettono di misurare il ritardo effettivo. Una pausa oltre 15 s dentro una candela interrompe la sequenza.")
             st.download_button('Diagnostica CSV',q.to_csv(index=False),'tick.csv')
     if d.empty:
         return
     g=d[d.model==d.model.iloc[0]]
     v=g[g.outcome.isin(['Corretta','Errata'])]
     wins=int((v.outcome=='Corretta').sum())
-    st.metric('Accuratezza osservata',f'{wins/len(v):.1%}' if len(v) else 'Da misurare')
+    st.metric('Accuratezza simulata · ricezione',f'{wins/len(v):.1%}' if len(v) else 'Da misurare')
     st.write(f'Corrette {wins} · Errate {len(v)-wins} · Pari {sum(g.outcome=="Pari")}')
     st.write(f'Non verificabili {sum(g.outcome=="Non verificabile")} · In attesa {sum(g.outcome=="Attesa")} · WAIT {sum(g.signal=="WAIT")}')
     if len(v):
@@ -140,3 +146,24 @@ with st.expander('Laboratorio storico'):
                 st.warning('Dati insufficienti per completare tutti i confronti.')
     else:
         st.write('Disponibile dopo il primo addestramento.')
+
+with st.expander('Verifica con una seconda fonte'):
+    st.caption('Carica quotazioni EUR/USD indipendenti con orari precisi. CSV con ts (secondi Unix UTC) e price (prezzo medio). Confronta gli ultimi 5 minuti del registro. La differenza di prezzo da sola non misura la latenza.')
+    ref=st.file_uploader('CSV di confronto',type=['csv'])
+    if ref is not None:
+        from research import reference_check
+        try:
+            db=database(path)
+            try:
+                local=pd.read_sql_query('SELECT received,price FROM ticks WHERE received>=? ORDER BY id',db,params=(time.time()-300,))
+            finally:
+                db.close()
+            compare_ticks=reference_check(local,pd.read_csv(ref))
+            matched=compare_ticks.dropna()
+            if matched.empty:
+                st.warning('Nessuna quotazione comune entro 3 s.')
+            else:
+                st.write(f'Abbinati {len(matched)} su {len(local)} · Scarto mediano {matched.pip_abs.median():.2f} pip')
+                st.download_button('Confronto CSV',compare_ticks.to_csv(index=False),'confronto.csv')
+        except (ValueError, KeyError, TypeError):
+            st.error('Verifica le colonne ts e price del CSV.')

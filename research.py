@@ -98,3 +98,17 @@ def daily_interval(log,reference):
         return None
     samples=np.random.default_rng(42).multinomial(len(totals),np.full(len(totals),1/len(totals)),size=5000)
     return np.quantile((samples@totals['sum'].values)/(samples@totals['size'].values),[.025,.975])
+
+
+def reference_check(ticks, reference):
+    """Past-only matching against independent EUR/USD mid prices, epoch seconds UTC."""
+    def clean(data,field,name):
+        a=data[[field,'price']].astype(float).rename(columns={field:name,'price':name+'_price'})
+        if not np.isfinite(a).all().all() or (a<=0).any().any():
+            raise ValueError('Dati non validi')
+        return a.sort_values(name,kind='stable').drop_duplicates(name,keep='last')
+    a=clean(ticks,'received','rx')
+    b=clean(reference,'ts','ref')
+    matched=pd.merge_asof(a,b,left_on='rx',right_on='ref',direction='backward',tolerance=3.)
+    matched['pip_abs']=(matched.rx_price-matched.ref_price).abs()*10000
+    return matched

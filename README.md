@@ -1,6 +1,6 @@
-# EUR/USD 6.2 · solo simulazione
+# EUR/USD 6.3 · solo simulazione
 
-Versione sperimentale derivata dalla 6.1 (fe32619). Nessuna API di broker. Questa variante è limitata a EUR/USD. La dashboard sostituisce le schermate di rischio, gli altri simboli e il grafico della 6.1. Non inserire mai chiavi nel repository. Usare un ambiente privato con accesso autenticato. Chi può accedere alla dashboard con chiave configurata sul server vede gli stessi risultati e può comandare il processo integrato.
+Versione sperimentale derivata dalla 6.2 (e68570f). Nessuna API di broker. Questa variante è limitata a EUR/USD. La dashboard sostituisce le schermate di rischio, gli altri simboli e il grafico della 6.1. Non inserire mai chiavi nel repository. Usare un ambiente privato con accesso autenticato. Chi può accedere alla dashboard con chiave configurata sul server vede gli stessi risultati e può comandare il processo integrato.
 
 ## Avvio
 
@@ -11,7 +11,7 @@ Versione sperimentale derivata dalla 6.1 (fe32619). Nessuna API di broker. Quest
 
 ## Protocollo
 
-Gradient boosting e soglia 0,60 invariati. Ogni avvio richiede almeno 61 minuti consecutivi di WebSocket, scartando minuti con pause superiori a 15 s o estremi scoperti oltre 15 s. Si usano solo tick arrivati entro il minuto con ritardo massimo 3 s. Una sequenza irregolare può impedire del tutto i segnali. Registrazione una volta al minuto entro i primi 5 s dopo il calcolo, altrimenti WAIT. Confronto tra ultimo prezzo disponibile alla decisione e ultimo noto alla scadenza esatta 60 s dopo, entrambi freschi entro 3 s. Gli orari di mercato dei due tick possono distare da 57 a 63 s. I timestamp del fornitore non misurano il solo tempo di rete. Il prezzo indicativo non è un prezzo negoziabile.
+Gradient boosting e soglia 0,60 invariati. Ogni avvio richiede almeno 61 minuti consecutivi di WebSocket, scartando minuti con pause superiori a 15 s o estremi scoperti oltre 15 s. Le candele sono costruite per orario di ricezione sul server. Si accettano timestamp al minuto nel minuto di ricezione oppure timestamp con scarto da 0 a 3 s. Non è possibile stabilire la latenza effettiva dai timestamp arrotondati. Archivio RX63 separato dai risultati 6.2. La verifica opzionale con CSV esterno abbina solo quotazioni indipendenti precedenti o simultanee entro 3 s, senza inferire la latenza dallo scarto tra prezzi. Una sequenza irregolare può impedire del tutto i segnali. Registrazione una volta al minuto entro i primi 5 s del minuto, altrimenti WAIT. Confronto tra ultimo prezzo disponibile alla decisione e ultimo noto alla scadenza esatta 60 s dopo, entrambi ricevuti entro i 3 s precedenti. Gli orari di ricezione dei due tick possono distare da 57 a 63 s. I timestamp del fornitore non misurano il solo tempo di rete. Il prezzo indicativo non è un prezzo negoziabile.
 
 Lo storico REST usa candele consolidate, il live soltanto tick ricevuti. Le due serie possono differire. Il laboratorio ripete la selezione 6.1 e valuta anche il modello prefissato su quattro blocchi successivi con addestramento crescente e rimozione delle etichette a cavallo. Le finestre di verifica sono disgiunte, i training si sovrappongono. I blocchi non sono nuovi dati prospettici. Confronti sulle stesse righe valutabili, anche da apertura ad apertura come sensibilità all'ingresso. I riferimenti che si astengono cambiano il denominatore. Le variabili su 5, 15, 30 e 60 minuti includono la volatilità. Nessuna nuova ottimizzazione. Notizie escluse senza archivio con orario di prima disponibilità e revisioni.
 

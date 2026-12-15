@@ -9,7 +9,7 @@ import requests
 from core import Feed, frozen_gradient, ml_features, make_signal, indicators
 from research import validate
 
-DB=os.getenv('FX_DB','data/eurusd.sqlite')
+DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx63'
 AGE=3
 minute=pd.Timedelta('1min')
 
@@ -34,14 +34,23 @@ def database(path):
     return db
 
 
+def valid_stamp(ts,rx):
+    # A minute label only identifies the bucket. Never infer network latency.
+    return 0 <= rx-ts <= AGE or (ts % 60 == 0 and ts <= rx < ts+60)
+
+
+def recent(ts,rx,at):
+    return valid_stamp(ts,rx) and 0 <= at-rx <= AGE
+
+
 def settle(db,now):
     for slot,signal,entry,due in db.execute(
             "SELECT slot,signal,entry,due FROM decisions WHERE outcome='Attesa' AND due<=?",(now,)).fetchall():
         q=db.execute("""SELECT price,ts,received FROM ticks WHERE received BETWEEN ? AND ?
-          AND ts BETWEEN ? AND received ORDER BY received DESC,id DESC LIMIT 1""",
-          (due-AGE,due,due-AGE)).fetchone()
+          ORDER BY received DESC,id DESC LIMIT 1""",
+          (due-AGE,due)).fetchone()
         outcome='Non verificabile'
-        if q:
+        if q and recent(q[1],q[2],due):
             outcome='Pari' if q[0]==entry else ('Corretta' if (q[0]>entry)==(signal=='BUY') else 'Errata')
         db.execute('UPDATE decisions SET outcome=?,exit=?,exit_ts=?,exit_rx=? WHERE slot=?',
                    (outcome,*(q or (None,None,None)),slot))
@@ -51,8 +60,11 @@ def forecast(events,slot,exp):
     # Only observations available by the boundary. Never revise closed bars.
     rows={}
     for t,p,r in events:
-        k=t.floor('min')
-        if k>=slot or k<slot-120*minute or r>=k+minute or not 0<=(r-t).total_seconds()<=AGE:
+        if not valid_stamp(t.timestamp(),r.timestamp()):
+            continue
+        t=r
+        k=r.floor('min')
+        if k>=slot or k<slot-120*minute:
             continue
         a=rows.setdefault(k,[p,p,p,p,t,t,0])
         a[1]=max(a[1],p)
@@ -79,8 +91,8 @@ def forecast(events,slot,exp):
 
 def record(db,slot,exp,score,trad,note,last,now):
     signal='WAIT'
-    if not last or not 0<=now-last[0].timestamp()<=AGE or last[2].timestamp()>now:
-        note='Prezzo assente o vecchio'
+    if not last or not recent(last[0].timestamp(),last[2].timestamp(),now):
+        note=' · '.join(filter(None,[note,'Ricezione assente, oltre 3 s o orario incoerente']))
     elif not 0<=now-slot.timestamp()<=5:
         note='Fuori finestra'
     elif score is not None and not note:
@@ -89,7 +101,7 @@ def record(db,slot,exp,score,trad,note,last,now):
             note='Soglia non raggiunta'
     quote=(last[1],last[0].timestamp(),last[2].timestamp()) if signal!='WAIT' else (None,)*3
     db.execute("""INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)""",
-        (int(slot.timestamp()),exp['id'],now,signal,note,score,trad,*quote,now+60,
+        (int(slot.timestamp()),'RX63-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
          'Attesa' if signal!='WAIT' else 'WAIT'))
 
 
@@ -122,7 +134,7 @@ def run(path,key,stop=None):
                 batch=list(feed.events)
                 feed.events.clear()
                 status,connections=feed.status,feed.connections
-            now=utc()
+                now=utc()
             slot=now.floor('min')
             with db:
                 db.executemany('INSERT INTO ticks(ts,price,received) VALUES(?,?,?)',

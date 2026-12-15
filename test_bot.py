@@ -121,3 +121,34 @@ class Test(unittest.TestCase):
         self.db.execute('INSERT INTO ticks(ts,price,received) VALUES(?,?,?)',(self.t+60,1.,self.t+60))
         settle(self.db,self.t+60)
         self.assertEqual(self.result(),'Pari')
+
+    def test_minute_clock(self):
+        from worker import recent
+        self.assertTrue(recent(self.t, self.t+58, self.t+60))
+        self.assertFalse(recent(self.t, self.t+58, self.t+62))
+        self.assertFalse(recent(self.t, self.t+61, self.t+61))
+        self.assertFalse(recent(self.t+5, self.t+40, self.t+40))
+        self.assertFalse(recent(self.t+60, self.t+59, self.t+60))
+        r=self.slot-pd.Timedelta(seconds=1)
+        record(self.db,self.slot,{'id':'test'},.7,'BUY','',(r.floor('min'),1.,r),self.t)
+        self.db.execute('INSERT INTO ticks(ts,price,received) VALUES(?,?,?)',(self.t,1.1,self.t+59))
+        settle(self.db,self.t+60)
+        self.assertEqual(self.result(),'Corretta')
+        self.assertEqual(self.db.execute('select exit_ts,exit_rx from decisions').fetchone(),(self.t,self.t+59))
+
+    def test_rounded_stream(self):
+        exp=frozen_gradient(bars(),self.slot)
+        times=pd.date_range(self.slot-61*minute,self.slot,freq='2s',inclusive='left')
+        events=[(r.floor('min'),1+.001*np.sin(i),r) for i,r in enumerate(times)]
+        score=forecast(events,self.slot,exp)[0]
+        self.assertIsNotNone(score)
+        self.assertEqual(score,forecast([(r,p,r) for _,p,r in events],self.slot,exp)[0])
+        self.assertIsNone(forecast(events[:-30]+events[-10:],self.slot,exp)[0])
+
+    def test_reference(self):
+        from research import reference_check
+        a=pd.DataFrame(dict(received=[100.,110.],price=[1.,1.]))
+        b=pd.DataFrame(dict(ts=[99.,100.1],price=[1.0001,2.]))
+        result=reference_check(a,b)
+        self.assertAlmostEqual(result.pip_abs.iloc[0],1.)
+        self.assertTrue(pd.isna(result.ref.iloc[1]))
