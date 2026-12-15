@@ -11,7 +11,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 3.1")
+st.title("📈 Trading AI 1M · 4.0")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -61,7 +61,7 @@ def indicators(df):
     gain = change.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-change.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, float("nan"))
-    d["rsi"] = 100 - 100 / (1 + rs)
+    d["rsi"] = (100 - 100 / (1 + rs)).mask((loss == 0) & (gain > 0), 100).mask((loss == 0) & (gain == 0), 50)
     macd = d.close.ewm(span=12, adjust=False).mean() - d.close.ewm(span=26, adjust=False).mean()
     d["macd"] = macd
     d["macd_signal"] = macd.ewm(span=9, adjust=False).mean()
@@ -185,7 +185,7 @@ risk_amount = capital * risk_pct / 100
 a, b, c = st.columns(3)
 a.metric(symbol, f"{price:.5f}")
 b.metric("Segnale", signal)
-c.metric("Concordanza indicatori", f"{(score-50)//13}/3" if signal != "WAIT" else "Non concordi")
+c.metric("Concordanza indicatori", f"{(score-50)//13}/3" if signal != "WAIT" else ("Dati non validati" if reason else "Non concordi"))
 colors = {"BUY":"green", "SELL":"red", "WAIT":"orange"}
 st.markdown(f":{colors[signal]}[**{signal} — segnale sperimentale**]")
 st.caption("Il punteggio è una regola euristica, NON una probabilità di successo.")
@@ -249,6 +249,87 @@ for i in range(max(0,len(d)-101),len(d)-1):
     results.append((delta>0)==(sig=="BUY"))
 st.metric("Segnali storici valutati",len(results))
 st.metric("Accuratezza storica",f"{100*sum(results)/len(results):.1f}%" if results else "Non disponibile")
+
+# Independent historical research: fixed candidates, chronological holdout.
+def research_frame(raw):
+    z = raw.sort_values("datetime").drop_duplicates("datetime").copy()
+    z = z.dropna(subset=["open", "high", "low", "close"])
+    z = indicators(z).reset_index(drop=True)
+    z["decision"] = z.datetime + pd.Timedelta(minutes=1)
+    # Higher timeframes include only full, completed groups of minute bars.
+    for minutes in (5, 15):
+        grouped = z.set_index("datetime").close.resample(f"{minutes}min", label="right", closed="left").agg(["last", "count"])
+        grouped = grouped[grouped["count"] == minutes].copy()
+        grouped["trend"] = grouped["last"].ewm(span=9, adjust=False, min_periods=21).mean() - grouped["last"].ewm(span=21, adjust=False, min_periods=21).mean()
+        trend = grouped[["trend"]].rename(columns={"trend":f"trend{minutes}"})
+        z = pd.merge_asof(z.sort_values("decision"), trend, left_on="decision", right_index=True, direction="backward", tolerance=pd.Timedelta(minutes=minutes-1))
+    z["next_delta"] = z.close.shift(-1)-z.close
+    z["consecutive"] = z.datetime.shift(-1)-z.datetime == pd.Timedelta(minutes=1)
+    z["originale"] = [make_signal(r)[0] if pd.notna(r.rsi) else "WAIT" for r in z.itertuples()]
+    z["tre_indicatori"] = "WAIT"
+    z.loc[(z.ema9>z.ema21)&(z.macd>z.macd_signal)&z.rsi.between(50,68,inclusive="neither"), "tre_indicatori"] = "BUY"
+    z.loc[(z.ema9<z.ema21)&(z.macd<z.macd_signal)&z.rsi.between(32,50,inclusive="neither"), "tre_indicatori"] = "SELL"
+    z["multi_tf"] = z.originale.where(((z.originale=="BUY")&(z.trend5>0)&(z.trend15>0))|((z.originale=="SELL")&(z.trend5<0)&(z.trend15<0)), "WAIT")
+    z["momentum"] = "WAIT"
+    delta=z.close.diff()
+    contiguous=z.datetime.diff()==pd.Timedelta(minutes=1)
+    z.loc[contiguous&(delta>0),"momentum"]="BUY"
+    z.loc[contiguous&(delta<0),"momentum"]="SELL"
+    z["sempre_rialzo"]="BUY"
+    return z
+
+def research_metrics(frame, col):
+    x=frame[frame.consecutive & frame.next_delta.notna() & frame[col].isin(["BUY","SELL"])]
+    correct=int(((x.next_delta>0)&(x[col]=="BUY") | (x.next_delta<0)&(x[col]=="SELL")).sum())
+    wrong=int(((x.next_delta<0)&(x[col]=="BUY") | (x.next_delta>0)&(x[col]=="SELL")).sum())
+    ties=len(x)-correct-wrong
+    return {"Segnali":len(x),"Corretti":correct,"Errati":wrong,"Pari":ties,"Accuratezza":correct/(correct+wrong) if correct+wrong else None,"Valutabili":correct+wrong}
+
+def research_report(raw):
+    z=research_frame(raw)
+    if len(z)<800: raise ValueError("Servono almeno 800 candele per questo confronto.")
+    # Fixed chronological split, discard any label crossing the boundary.
+    cut=int(len(z)*.7)
+    training=z.iloc[350:cut-1].copy()
+    testing=z.iloc[cut:-1].copy()
+    strategies={"originale":"EMA / MACD / RSI (attuale)","tre_indicatori":"Tre indicatori concordi", "multi_tf":"Filtro trend 5 e 15 min", "momentum":"Direzione minuto precedente", "sempre_rialzo":"Riferimento: sempre rialzo"}
+    train={k:research_metrics(training,k) for k in strategies}
+    eligible=[k for k in ("originale","tre_indicatori","multi_tf","momentum") if train[k]["Valutabili"]>=100]
+    selected=max(eligible,key=lambda k:train[k]["Accuratezza"]) if eligible else None
+    rows=[]
+    for k,name in strategies.items():
+        v=research_metrics(testing,k); a=train[k]["Accuratezza"]
+        rows.append({"Strategia":name,"Scelta sul 70%":k==selected,"N. sviluppo":train[k]["Valutabili"],"Acc. sviluppo (%)":round(100*a,1) if a is not None else None,"N. verifica":v["Valutabili"],"Corretti":v["Corretti"],"Errati":v["Errati"],"Pari":v["Pari"],"Acc. verifica (%)":round(100*v["Accuratezza"],1) if v["Accuratezza"] is not None else None})
+    return pd.DataFrame(rows),len(z),str(testing.datetime.iloc[0]),str(testing.datetime.iloc[-1]),strategies.get(selected,"Nessuna: campione insufficiente")
+
+st.subheader("Laboratorio storico — fino a 5.000 candele")
+st.caption("Ricerca didattica separata dal WebSocket. Nessuna modifica automatica alla strategia live. Selezione sul primo 70% dei dati; verifica cronologica sul restante 30%. I primi 350 minuti servono per inizializzare gli indicatori.")
+if st.button("Avvia test storico 5.000 candele", key="run_research"):
+    try:
+        resp=requests.get("https://api.twelvedata.com/time_series",params={"symbol":symbol,"interval":"1min","outputsize":5000,"timezone":"UTC","apikey":api_key},timeout=30)
+        resp.raise_for_status(); payload=resp.json()
+        if "values" not in payload: raise ValueError("Il fornitore non ha restituito le candele richieste. Verifica piano e crediti.")
+        raw=pd.DataFrame(payload["values"])
+        raw["datetime"]=pd.to_datetime(raw.datetime,utc=True)
+        for c in ("open","high","low","close"): raw[c]=pd.to_numeric(raw[c],errors="coerce")
+        # Avoid potentially provisional recent bars in historical research.
+        raw=raw[raw.datetime+pd.Timedelta(minutes=3)<=pd.Timestamp.now(tz="UTC")]
+        st.session_state["research_result"]=(symbol,research_report(raw))
+    except ValueError as e:
+        st.error("Test non completato: " + (str(e) if str(e).startswith(("Servono almeno","Il fornitore")) else "formato dati non valido"))
+    except Exception:
+        st.error("Test non completato: richiesta dati o calcolo non riusciti. Nessun risultato inventato.")
+if "research_result" in st.session_state and st.session_state.research_result[0]==symbol:
+    table,n,start,end,chosen=st.session_state.research_result[1]
+    st.metric("Candele effettive",n)
+    st.write("Strategia selezionata sul periodo di sviluppo: "+chosen)
+    st.caption("Verifica UTC: "+start+" — "+end)
+    st.dataframe(table,use_container_width=True,hide_index=True)
+    st.download_button("Esporta confronto CSV",table.to_csv(index=False).encode(),"confronto_storico.csv","text/csv")
+    st.caption("Accuratezza = corretti / (corretti + errati). Pari e WAIT esclusi dal denominatore; i pari sono mostrati separatamente. Nessun costo, spread, ritardo o prezzo eseguibile simulato. Il riferimento sempre rialzo aiuta a distinguere una tendenza del mercato da una possibile capacità predittiva. Il periodo di verifica non è un test in diretta e non va usato ripetutamente per scegliere i parametri.")
+else:
+    st.info("Premi Avvia test storico per ottenere il confronto; non si aggiorna automaticamente e non consuma crediti aggiuntivi finché non lo richiedi.")
+
 st.subheader("Grafico — ultime 100 candele")
 plot = d[["datetime", "close", "ema9", "ema21"]].tail(100).melt(id_vars="datetime", var_name="Serie", value_name="Prezzo")
 chart = alt.Chart(plot).mark_line().encode(x=alt.X("datetime:T", title="Ora"), y=alt.Y("Prezzo:Q", scale=alt.Scale(zero=False), axis=alt.Axis(format=".5f")), color="Serie:N", tooltip=["datetime:T", "Serie:N", alt.Tooltip("Prezzo:Q", format=".5f")]).properties(height=300)
