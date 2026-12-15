@@ -1,12 +1,13 @@
 import os
 from datetime import datetime, timezone
 import pandas as pd
+import altair as alt
 import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 2.0")
+st.title("📈 Trading AI 1M · 2.1")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -142,23 +143,27 @@ else:
 st.subheader("Verifica segnali — sessione corrente")
 seconds = 60 - now.second
 st.caption(f"Prossima candela tra circa {seconds} secondi al momento dell'aggiornamento. Non è un timer live.")
-if obs:
-    history = pd.DataFrame(list(obs.values()))
-    wins = int((history.Esito == "Corretto").sum())
-    losses = int((history.Esito == "Errato").sum())
-    st.metric("Direzioni corrette", f"{wins}/{wins+losses}")
-    if wins+losses:
-        st.metric("Accuratezza osservata", f"{100*wins/(wins+losses):.1f}%")
-    st.caption("Confronto tra chiusure consecutive, non prezzi eseguibili. Campione non validato; nessun profitto reale.")
-    st.metric("Punti virtuali (+1/-1)", wins-losses)
+history = pd.DataFrame(list(obs.values()), columns=["Mercato","Candela UTC","Segnale","Prezzo","Esito"])
+wins = int((history.Esito == "Corretto").sum())
+losses = int((history.Esito == "Errato").sum())
+st.metric("Previsioni registrate", len(history))
+st.metric("Corrette", wins)
+st.metric("Errate", losses)
+st.metric("In attesa", int((history.Esito == "In attesa").sum()))
+st.metric("Accuratezza osservata", f"{100*wins/(wins+losses):.1f}%" if wins+losses else "Non disponibile")
+st.metric("Punti virtuali (+1/-1)", wins-losses)
+st.caption("Confronto tra chiusure consecutive, non prezzi eseguibili. WAIT non viene conteggiato. Nessun profitto reale.")
+if not history.empty:
     st.dataframe(history, use_container_width=True)
     st.download_button("Esporta verifica CSV", history.to_csv(index=False).encode(), "verifica.csv", "text/csv")
 else:
-    st.info("In attesa di un segnale recente da verificare.")
+    st.info("In attesa del primo segnale BUY o SELL recente.")
 st.caption("Lo storico resta nella sessione aperta; può perdersi alla chiusura o al riavvio. Esportalo prima di uscire.")
 
 st.subheader("Grafico — ultime 100 candele")
-st.line_chart(d.set_index("datetime")[["close", "ema9", "ema21"]].tail(100))
+plot = d[["datetime", "close", "ema9", "ema21"]].tail(100).melt(id_vars="datetime", var_name="Serie", value_name="Prezzo")
+chart = alt.Chart(plot).mark_line().encode(x=alt.X("datetime:T", title="Ora"), y=alt.Y("Prezzo:Q", scale=alt.Scale(zero=False), axis=alt.Axis(format=".5f")), color="Serie:N", tooltip=["datetime:T", "Serie:N", alt.Tooltip("Prezzo:Q", format=".5f")]).properties(height=300)
+st.altair_chart(chart, use_container_width=True)
 st.subheader("Livelli tecnici illustrativi (ATR)")
 st.write(f"ATR(14): {atr:.5f}")
 st.write(f"BUY: stop indicativo {price-atr:.5f} · target indicativo {price+1.5*atr:.5f}")
