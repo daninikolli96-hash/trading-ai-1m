@@ -11,7 +11,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 3.0")
+st.title("📈 Trading AI 1M · 3.1")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -163,8 +163,22 @@ if len(d) < 40:
 # Analizza la penultima candela, per evitare quella ancora in formazione.
 row = d.iloc[-1]
 signal, score, why = make_signal(row)
-if not last or not (0 <= (now-last[0]).total_seconds() <= 15) or row.datetime != now.floor("min")-pd.Timedelta(minutes=1) or row.datetime not in ticks or row.datetime == min(ticks):
-    signal, score, why = "WAIT", 0, "In attesa di una candela WebSocket completa e recente."
+# Distinguish stale quotes, missing minutes and incomplete initial minute.
+expected = now.floor("min") - pd.Timedelta(minutes=1)
+reason = None
+if not last:
+    reason = "Nessun prezzo WebSocket ricevuto."
+elif not 0 <= (now-last[0]).total_seconds() <= 15:
+    reason = "Ultimo prezzo WebSocket troppo vecchio (oltre 15 secondi)."
+elif row.datetime != expected:
+    reason = "Ultima candela chiusa non disponibile: attesa " + str(expected)
+elif expected not in ticks:
+    reason = "Nessun tick WebSocket nel minuto precedente."
+elif expected == min(ticks):
+    reason = "Primo minuto parziale: attesa del prossimo minuto completo."
+st.caption(f"Minuti WebSocket ricevuti: {len(ticks)} · ultimo minuto: {max(ticks) if ticks else 'nessuno'}")
+if reason:
+    signal, score, why = "WAIT", 0, reason
 price, atr = float(row.close), float(row.atr)
 risk_amount = capital * risk_pct / 100
 
@@ -222,6 +236,19 @@ else:
     st.info("In attesa del primo segnale BUY o SELL recente.")
 st.caption("Lo storico resta nella sessione aperta; può perdersi alla chiusura o al riavvio. Esportalo prima di uscire.")
 
+st.subheader("Test storico separato — ultime 100 candele")
+st.caption("Simulazione retrospettiva, non segnali ricevuti in diretta. Non include costi o ritardi.")
+results = []
+for i in range(max(0,len(d)-101),len(d)-1):
+    r, nxt = d.iloc[i], d.iloc[i+1]
+    if nxt.datetime-r.datetime != pd.Timedelta(minutes=1): continue
+    sig, _, _ = make_signal(r)
+    if sig == "WAIT": continue
+    delta = nxt.close-r.close
+    if delta == 0: continue
+    results.append((delta>0)==(sig=="BUY"))
+st.metric("Segnali storici valutati",len(results))
+st.metric("Accuratezza storica",f"{100*sum(results)/len(results):.1f}%" if results else "Non disponibile")
 st.subheader("Grafico — ultime 100 candele")
 plot = d[["datetime", "close", "ema9", "ema21"]].tail(100).melt(id_vars="datetime", var_name="Serie", value_name="Prezzo")
 chart = alt.Chart(plot).mark_line().encode(x=alt.X("datetime:T", title="Ora"), y=alt.Y("Prezzo:Q", scale=alt.Scale(zero=False), axis=alt.Axis(format=".5f")), color="Serie:N", tooltip=["datetime:T", "Serie:N", alt.Tooltip("Prezzo:Q", format=".5f")]).properties(height=300)
