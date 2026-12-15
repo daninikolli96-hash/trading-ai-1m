@@ -6,7 +6,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M")
+st.title("📈 Trading AI 1M · 2.0")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -108,12 +108,54 @@ risk_amount = capital * risk_pct / 100
 a, b, c = st.columns(3)
 a.metric(symbol, f"{price:.5f}")
 b.metric("Segnale", signal)
-c.metric("Punteggio tecnico", f"{score}%")
+c.metric("Concordanza indicatori", f"{(score-50)//13}/3" if signal != "WAIT" else "Non concordi")
+colors = {"BUY":"green", "SELL":"red", "WAIT":"orange"}
+st.markdown(f":{colors[signal]}[**{signal} — segnale sperimentale**]")
 st.caption("Il punteggio è una regola euristica, NON una probabilità di successo.")
 st.subheader("Motivazione")
 st.write(why)
 st.write("Candela analizzata (UTC): " + str(row.datetime))
 st.metric("Rischio teorico impostato", f"€{risk_amount:.2f}", help="Solo simulazione; non è una raccomandazione d'investimento.")
+
+# Track only signals actually observed during this browser session.
+if "observations" not in st.session_state:
+    st.session_state.observations = {}
+obs = st.session_state.observations
+stamp = row.datetime
+now = pd.Timestamp.now(tz="UTC")
+# Candle timestamps denote opening times; next candle must be closed.
+closed = d[d.datetime + pd.Timedelta(minutes=1) <= now]
+for (pair, t), item in obs.items():
+    if pair != symbol or item["Esito"] != "In attesa":
+        continue
+    match = closed[closed.datetime == t + pd.Timedelta(minutes=1)]
+    if not match.empty:
+        end = float(match.iloc[0].close)
+        delta = end - item["Prezzo"]
+        item["Esito"] = "Pari" if delta == 0 else ("Corretto" if (delta > 0) == (item["Segnale"] == "BUY") else "Errato")
+    elif now > t + pd.Timedelta(minutes=5):
+        item["Esito"] = "Non verificabile"
+if signal != "WAIT" and pd.Timedelta(minutes=1) <= now-stamp < pd.Timedelta(minutes=2):
+    obs.setdefault((symbol, stamp), {"Mercato":symbol,"Candela UTC":str(stamp),"Segnale":signal,"Prezzo":price,"Esito":"In attesa"})
+else:
+    st.caption("Nessun nuovo segnale registrato se la candela non è recente o il segnale è WAIT.")
+st.subheader("Verifica segnali — sessione corrente")
+seconds = 60 - now.second
+st.caption(f"Prossima candela tra circa {seconds} secondi al momento dell'aggiornamento. Non è un timer live.")
+if obs:
+    history = pd.DataFrame(list(obs.values()))
+    wins = int((history.Esito == "Corretto").sum())
+    losses = int((history.Esito == "Errato").sum())
+    st.metric("Direzioni corrette", f"{wins}/{wins+losses}")
+    if wins+losses:
+        st.metric("Accuratezza osservata", f"{100*wins/(wins+losses):.1f}%")
+    st.caption("Confronto tra chiusure consecutive, non prezzi eseguibili. Campione non validato; nessun profitto reale.")
+    st.metric("Punti virtuali (+1/-1)", wins-losses)
+    st.dataframe(history, use_container_width=True)
+    st.download_button("Esporta verifica CSV", history.to_csv(index=False).encode(), "verifica.csv", "text/csv")
+else:
+    st.info("In attesa di un segnale recente da verificare.")
+st.caption("Lo storico resta nella sessione aperta; può perdersi alla chiusura o al riavvio. Esportalo prima di uscire.")
 
 st.subheader("Grafico — ultime 100 candele")
 st.line_chart(d.set_index("datetime")[["close", "ema9", "ema21"]].tail(100))
