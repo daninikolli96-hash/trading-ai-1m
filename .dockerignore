@@ -1,0 +1,6 @@
+data/
+.env
+.streamlit/
+__pycache__/
+*.sqlite*
+*.csv

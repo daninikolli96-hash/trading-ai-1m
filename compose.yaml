@@ -1,0 +1,19 @@
+services:
+  collector:
+    build: .
+    restart: unless-stopped
+    command: python worker.py
+    environment:
+      TWELVE_DATA_API_KEY: ${TWELVE_DATA_API_KEY:?Chiave mancante}
+    volumes:
+      - ./data:/app/data
+  dashboard:
+    build: .
+    restart: unless-stopped
+    command: streamlit run app.py --server.address=0.0.0.0
+    environment:
+      FX_EXTERNAL: "1"
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ./data:/app/data
