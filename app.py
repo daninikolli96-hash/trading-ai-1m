@@ -2,6 +2,8 @@ import os
 import json
 import time
 import threading
+from collections import deque
+import hashlib
 import websocket
 from datetime import datetime, timezone
 import pandas as pd
@@ -11,7 +13,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 5.0")
+st.title("📈 Trading AI 1M · 6.0")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -97,6 +99,7 @@ class Feed:
     def __init__(self, key, pair):
         self.lock = threading.Lock()
         self.ticks = {}
+        self.events = deque(maxlen=20000)
         self.status = "Connessione in corso"
         self.last = None
         self.active = time.monotonic()
@@ -122,6 +125,7 @@ class Feed:
                 with self.lock:
                     if self.last is not None and t < self.last[0]: return
                     self.last=(t,price); self.status="Prezzi ricevuti"
+                    self.events.append((t,price,pd.Timestamp.now(tz="UTC")))
                     a=self.ticks.setdefault(minute,[price,price,price,price])
                     a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
                     if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
@@ -130,7 +134,7 @@ class Feed:
         except Exception: self.set_status("Messaggio non interpretabile")
 
 if not api_key: st.info("Inserisci la chiave API nelle impostazioni."); st.stop()
-if st.session_state.get("feed_id") != (api_key,symbol) or "feed" not in st.session_state:
+if st.session_state.get("feed_id") != (api_key,symbol) or "feed" not in st.session_state or not hasattr(st.session_state.feed, "events"):
     if "feed" in st.session_state: st.session_state.feed.stop=True; st.session_state.feed.ws.close()
     st.session_state.feed=Feed(api_key,symbol); st.session_state.feed_id=(api_key,symbol)
 feed=st.session_state.feed
@@ -332,7 +336,7 @@ else:
     st.info("Premi Avvia test storico per ottenere il confronto; non si aggiorna automaticamente e non consuma crediti aggiuntivi finché non lo richiedi.")
 
 # Independent ML research only. No live model or orders.
-def ml_features(raw):
+def ml_features(raw, require_target=True):
     import numpy as np
     z = raw.sort_values('datetime').drop_duplicates('datetime').dropna(subset=['open','high','low','close']).copy().reset_index(drop=True)
     z = z[(z[['open','high','low','close']] > 0).all(axis=1)].reset_index(drop=True)
@@ -359,7 +363,7 @@ def ml_features(raw):
     if not blocks: raise ValueError('Nessuna candela valida.')
     z=pd.concat(blocks,ignore_index=True)
     features=[x for x in z.columns if x.startswith(('ret','vol','trend','range_pos'))]+['body','range','upper_wick','lower_wick','hour_sin','hour_cos']
-    z=z.replace([np.inf,-np.inf],np.nan).dropna(subset=features+['next_delta','target_time']).reset_index(drop=True)
+    z=z.replace([np.inf,-np.inf],np.nan).dropna(subset=features+(['next_delta','target_time'] if require_target else [])).reset_index(drop=True)
     return z,features
 
 def ml_report(raw):
@@ -450,6 +454,94 @@ if 'ml_result' in st.session_state and st.session_state.ml_result[0]==symbol:
     st.download_button('Esporta dettagli test IA CSV',details.to_csv(index=False).encode(),'dettagli_test_ia.csv','text/csv')
     st.caption('I periodi possono sovrapporsi ai test precedenti: la verifica non è un campione completamente nuovo rispetto all’intero progetto. Servono dati futuri indipendenti. Pari esclusi dall’accuratezza; WAIT escluso. Le soglie non sono probabilità calibrate. Nessun costo o prezzo eseguibile; nessun ordine reale.')
 
+
+
+# Forward-only experiment: a fresh, fixed model per session; no orders.
+def frozen_gradient(raw, cutoff):
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    raw=raw[raw.datetime+pd.Timedelta(minutes=1)<=cutoff].copy()
+    z,cols=ml_features(raw)
+    fit=z[z.next_delta!=0]
+    y=(fit.next_delta>0).astype(int)
+    if len(fit)<1000 or y.nunique()!=2:
+        raise ValueError('Campione insufficiente per il modello fisso.')
+    model=HistGradientBoostingClassifier(max_iter=70,max_leaf_nodes=7,min_samples_leaf=40,l2_regularization=2,random_state=42)
+    model.fit(fit[cols],y)
+    digest=hashlib.sha256(pd.util.hash_pandas_object(raw.sort_values('datetime')[['datetime','open','high','low','close']],index=False).values.tobytes()).hexdigest()[:16]
+    return {'model':model,'cols':cols,'cutoff':cutoff,'created':pd.Timestamp.now(tz='UTC'),'id':digest,'n':len(fit),'threshold':.6,'rows':[],'last_minute':None}
+
+def settle_forward(rows, events, now):
+    for r in rows:
+        if r['Esito']!='In attesa': continue
+        deadline=r['Scadenza UTC']; limit=deadline+pd.Timedelta(seconds=15)
+        candidates=[(t,p,received) for t,p,received in events if deadline<=t<=limit and t<=received+pd.Timedelta(seconds=2) and deadline<=received<=limit and 0<=(received-t).total_seconds()<=15]
+        if candidates:
+            t,p,received=min(candidates,key=lambda x:(x[0],x[2]))
+            r['Prezzo finale']=p; r['Ora prezzo finale UTC']=t; r['Ricezione finale UTC']=received
+            r['Esito']='Pari' if p==r['Prezzo ingresso'] else ('Corretto' if (p>r['Prezzo ingresso'])==(r['Segnale']=='BUY') else 'Errato')
+        elif now>limit:
+            r['Esito']='Non verificabile'
+
+st.subheader('Esperimento IA in diretta — 6.0')
+st.caption('Solo simulazione. Modello Gradient Boosting fisso, soglia 0,60 scelta in precedenza. Nuovo addestramento sullo storico disponibile, non la replica esatta del modello del test 5.0. Nessuna ottimizzazione sui risultati futuri.')
+slot='forward_v6_'+symbol
+if slot not in st.session_state and st.button('Avvia modello IA fisso',key='start_'+symbol):
+    try:
+        resp=requests.get('https://api.twelvedata.com/time_series',params={'symbol':symbol,'interval':'1min','outputsize':5000,'timezone':'UTC','apikey':api_key},timeout=30)
+        resp.raise_for_status(); payload=resp.json()
+        if 'values' not in payload: raise ValueError('Dati storici non disponibili.')
+        raw=pd.DataFrame(payload['values']); raw['datetime']=pd.to_datetime(raw.datetime,utc=True)
+        for col in ('open','high','low','close'): raw[col]=pd.to_numeric(raw[col],errors='coerce')
+        cutoff=pd.Timestamp.now(tz='UTC').floor('min')-pd.Timedelta(minutes=2)
+        with st.spinner('Addestramento una tantum…'):
+            st.session_state[slot]=frozen_gradient(raw,cutoff)
+    except Exception:
+        st.error('Addestramento non riuscito: verifica disponibilità delle 5.000 candele e librerie. Non è stato avviato alcun esperimento.')
+if slot in st.session_state:
+    exp=st.session_state[slot]
+    with feed.lock:
+        events=list(feed.events); live_last=feed.last
+    stamp_now=pd.Timestamp.now(tz='UTC')
+    settle_forward(exp['rows'],events,stamp_now)
+    st.caption(f"Modello {exp['id']} · {exp['n']} esempi di addestramento · avviato {exp['created']} · nessun riaddestramento automatico")
+    st.caption('Verifica 60 secondi dal momento della registrazione, con primo prezzo ricevuto entro 15 secondi dalla scadenza. Non sono prezzi eseguibili; eventuali ritardi sono registrati.')
+    minute=stamp_now.floor('min'); previous=minute-pd.Timedelta(minutes=1)
+    note=''; direction='WAIT'
+    if not live_last or not 0<=(stamp_now-live_last[0]).total_seconds()<=15:
+        note='Prezzo WebSocket assente o troppo vecchio.'
+    elif reason or row.datetime!=previous:
+        note=reason or 'Candela precedente non disponibile.'
+    elif previous<exp['created'].ceil('min'):
+        note='In attesa della prima candela interamente successiva all’addestramento.'
+    elif exp['last_minute']==minute:
+        note='Minuto già valutato: nessuna seconda previsione.'
+    elif stamp_now.second>15:
+        note='Finestra iniziale del minuto superata.'
+    else:
+        features,cols=ml_features(df[df.datetime<minute],require_target=False)
+        current=features[features.datetime==previous]
+        if current.empty:
+            note='Indicatori non disponibili: mancano candele consecutive.'
+        else:
+            probability=float(exp['model'].predict_proba(current[exp['cols']])[:,1][0])
+            direction='BUY' if probability>=exp['threshold'] else ('SELL' if probability<=1-exp['threshold'] else 'WAIT')
+            exp['last_minute']=minute
+            note='Soglia interna del modello; non probabilità di vincita calibrata.'
+            if direction!='WAIT':
+                exp['rows'].append({'Modello':exp['id'],'Mercato':symbol,'Ora decisione UTC':stamp_now,'Candela UTC':previous,'Ora prezzo ingresso UTC':live_last[0],'Prezzo ingresso':live_last[1],'Segnale':direction,'Score rialzo':probability,'Scadenza UTC':stamp_now+pd.Timedelta(seconds=60),'Prezzo finale':None,'Ora prezzo finale UTC':None,'Ricezione finale UTC':None,'Esito':'In attesa','Segnale tradizionale':signal})
+    st.write('Stato esperimento: '+direction+' — '+note)
+    hist=pd.DataFrame(exp['rows'])
+    wins=sum(r['Esito']=='Corretto' for r in exp['rows']); losses=sum(r['Esito']=='Errato' for r in exp['rows'])
+    st.metric('Previsioni IA registrate',len(exp['rows']))
+    st.metric('Corrette IA',wins); st.metric('Errate IA',losses)
+    st.metric('Accuratezza IA in diretta',f'{wins/(wins+losses):.1%}' if wins+losses else 'Non disponibile')
+    st.write('Pari:',sum(r['Esito']=='Pari' for r in exp['rows']),'· In attesa:',sum(r['Esito']=='In attesa' for r in exp['rows']),'· Non verificabili:',sum(r['Esito']=='Non verificabile' for r in exp['rows']))
+    if not hist.empty:
+        st.dataframe(hist,use_container_width=True,hide_index=True)
+        st.download_button('Esporta verifica IA in diretta CSV',hist.to_csv(index=False).encode(),'verifica_ia_diretta.csv','text/csv')
+    st.caption('Modello e registro restano nella sessione Streamlit; non sono persistenti. Esporta il CSV prima di chiudere. Non ricaricare manualmente la pagina. Nessun collegamento a broker.')
+else:
+    st.info('Avvia il modello fisso per raccogliere nuove osservazioni. Nessun segnale IA retroattivo viene registrato.')
 
 st.subheader("Grafico — ultime 100 candele")
 plot = d[["datetime", "close", "ema9", "ema21"]].tail(100).melt(id_vars="datetime", var_name="Serie", value_name="Prezzo")
