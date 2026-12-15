@@ -13,7 +13,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 6.0")
+st.title("📈 Trading AI 1M · 6.1")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -104,28 +104,72 @@ class Feed:
         self.last = None
         self.active = time.monotonic()
         self.stop = False
-        self.ws = websocket.WebSocketApp("wss://ws.twelvedata.com/v1/quotes/price?apikey=" + key,
-            on_open=lambda ws: ws.send(json.dumps({"action":"subscribe","params":{"symbols":pair}})),
-            on_message=self.message, on_error=lambda ws,e: self.set_status("Errore di connessione"),
-            on_close=lambda *args: self.set_status("Connessione chiusa"))
-        threading.Thread(target=lambda: self.ws.run_forever(ping_interval=20,ping_timeout=10),daemon=True).start()
-        threading.Thread(target=self.watch,daemon=True).start()
+        self.ws = None
+        self.key, self.pair = key, pair
+        self.connections = 0
+        self.last_heartbeat = 0.0
+        self.online = False
+        self.total_events = 0
+        self.last_receipt = None
+        threading.Thread(target=self.run, daemon=True).start()
+        threading.Thread(target=self.watch, daemon=True).start()
     def set_status(self,s):
         with self.lock: self.status=s
+    def on_open(self, ws):
+        with self.lock:
+            self.connections += 1
+            self.online = True
+            self.status = "Connesso; attesa sottoscrizione"
+            self.last_heartbeat = time.monotonic()
+        ws.send(json.dumps({"action":"subscribe","params":{"symbols":self.pair}}))
+    def on_close(self, *args):
+        with self.lock:
+            self.online=False
+            self.status="Connessione chiusa"
+    def run(self):
+        backoff=2
+        while not self.stop and time.monotonic()-self.active<90:
+            ws=websocket.WebSocketApp("wss://ws.twelvedata.com/v1/quotes/price?apikey=" + self.key,
+                on_open=self.on_open, on_message=self.message,
+                on_error=lambda ws,e:self.set_status("Errore di connessione"), on_close=self.on_close)
+            self.ws=ws
+            try:
+                ws.run_forever(ping_interval=20,ping_timeout=10)
+            except Exception:
+                self.set_status("Errore di connessione")
+            with self.lock: self.online=False
+            if self.stop: break
+            time.sleep(backoff)
+            backoff=min(backoff*2,30)
+    def close(self):
+        self.stop=True
+        if self.ws is not None: self.ws.close()
     def watch(self):
-        while not self.stop and time.monotonic()-self.active < 90:
-            time.sleep(5)
-        self.ws.close()
+        while not self.stop and time.monotonic()-self.active<90:
+            time.sleep(1)
+            ws=self.ws
+            if self.online and ws is not None and time.monotonic()-self.last_heartbeat>=10:
+                try:
+                    ws.send(json.dumps({"action":"heartbeat"}))
+                    self.last_heartbeat=time.monotonic()
+                except Exception:
+                    ws.close()
+        self.close()
     def message(self,ws,msg):
         try:
             x=json.loads(msg)
             if x.get("event")=="price":
+                if x.get('symbol') != self.pair: return
                 t=pd.Timestamp(float(x["timestamp"]),unit="s",tz="UTC")
                 price=float(x["price"]); minute=t.floor("min")
+                received=pd.Timestamp.now(tz="UTC")
+                if not 0<price<float('inf') or t>received+pd.Timedelta(seconds=2): return
                 with self.lock:
                     if self.last is not None and t < self.last[0]: return
                     self.last=(t,price); self.status="Prezzi ricevuti"
-                    self.events.append((t,price,pd.Timestamp.now(tz="UTC")))
+                    self.last_receipt=received
+                    self.total_events+=1
+                    self.events.append((t,price,received))
                     a=self.ticks.setdefault(minute,[price,price,price,price])
                     a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
                     if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
@@ -134,13 +178,17 @@ class Feed:
         except Exception: self.set_status("Messaggio non interpretabile")
 
 if not api_key: st.info("Inserisci la chiave API nelle impostazioni."); st.stop()
-if st.session_state.get("feed_id") != (api_key,symbol) or "feed" not in st.session_state or not hasattr(st.session_state.feed, "events"):
-    if "feed" in st.session_state: st.session_state.feed.stop=True; st.session_state.feed.ws.close()
+if st.session_state.get("feed_id") != (api_key,symbol) or "feed" not in st.session_state or not hasattr(st.session_state.feed, "total_events") or st.session_state.feed.stop:
+    if "feed" in st.session_state:
+        old=st.session_state.feed; old.stop=True
+        if old.ws is not None: old.ws.close()
     st.session_state.feed=Feed(api_key,symbol); st.session_state.feed_id=(api_key,symbol)
 feed=st.session_state.feed
 feed.active=time.monotonic()
 with feed.lock:
     last=feed.last; status=feed.status; ticks={k:v.copy() for k,v in feed.ticks.items()}
+    receipt=feed.last_receipt; total=feed.total_events; connections=feed.connections
+    diagnostic_events=list(feed.events); online=feed.online
 st.write("WebSocket: "+status)
 now=pd.Timestamp.now(tz="UTC")
 if last:
@@ -149,9 +197,31 @@ if last:
     st.metric("Età ultimo prezzo",f"{age:.1f} s")
 else: st.info("In attesa del primo prezzo WebSocket. Se non arriva, verifica accesso trial e mercato.")
 if st.button("Riconnetti WebSocket"):
-    feed.stop=True; feed.ws.close(); del st.session_state.feed; st.rerun()
+    feed.close(); del st.session_state.feed; st.rerun()
+st.subheader("Diagnostica quotazioni")
+st.write(f"Connessione: {'aperta' if online else 'in riconnessione'} · connessioni avviate: {connections}")
+st.write(f"Prezzi ricevuti nella sessione: {total}")
+recent=[(t,p,r) for t,p,r in diagnostic_events if 0<=(now-r).total_seconds()<=60]
+st.metric("Aggiornamenti negli ultimi 60 s",len(recent))
+if receipt is not None and last is not None:
+    st.metric("Ritardo alla ricezione",f"{(receipt-last[0]).total_seconds():.1f} s")
+    st.metric("Tempo senza nuovi prezzi",f"{(now-receipt).total_seconds():.1f} s")
+    st.caption("Età del prezzo = ritardo alla ricezione + tempo trascorso senza nuove quotazioni. Non sono la stessa cosa.")
+if len(diagnostic_events)>=2:
+    gaps=[(b[2]-a[2]).total_seconds() for a,b in zip(diagnostic_events[:-1],diagnostic_events[1:]) if (now-b[2]).total_seconds()<=300]
+    if gaps:
+        import statistics
+        st.write(f"Intervallo mediano tra aggiornamenti (ultimi 5 min): {statistics.median(gaps):.1f} s")
+if diagnostic_events:
+    diag=pd.DataFrame(diagnostic_events[-300:],columns=["Ora prezzo UTC","Prezzo","Ricezione UTC"])
+    diag["Ritardo ricezione s"]=(diag["Ricezione UTC"]-diag["Ora prezzo UTC"]).dt.total_seconds()
+    st.download_button("Esporta diagnostica quotazioni CSV",diag.to_csv(index=False).encode(),"diagnostica_quotazioni.csv","text/csv")
+st.caption("Heartbeat applicativo ogni 10 secondi e riconnessione automatica in caso di disconnessione. Nessun segnale su dati scaduti.")
 df,err=get_data(api_key,symbol)
 if err: st.error("Dati storici non disponibili"); st.stop()
+with feed.lock:
+    last=feed.last; ticks={k:v.copy() for k,v in feed.ticks.items()}
+now=pd.Timestamp.now(tz="UTC")
 if ticks:
     live=pd.DataFrame([[k,*v] for k,v in ticks.items()],columns=["datetime","open","high","low","close"])
     # Exclude first partial minute and current unfinished minute.
@@ -482,9 +552,9 @@ def settle_forward(rows, events, now):
         elif now>limit:
             r['Esito']='Non verificabile'
 
-st.subheader('Esperimento IA in diretta — 6.0')
+st.subheader('Esperimento IA in diretta — 6.1')
 st.caption('Solo simulazione. Modello Gradient Boosting fisso, soglia 0,60 scelta in precedenza. Nuovo addestramento sullo storico disponibile, non la replica esatta del modello del test 5.0. Nessuna ottimizzazione sui risultati futuri.')
-slot='forward_v6_'+symbol
+slot='forward_v61_'+symbol
 if slot not in st.session_state and st.button('Avvia modello IA fisso',key='start_'+symbol):
     try:
         resp=requests.get('https://api.twelvedata.com/time_series',params={'symbol':symbol,'interval':'1min','outputsize':5000,'timezone':'UTC','apikey':api_key},timeout=30)
