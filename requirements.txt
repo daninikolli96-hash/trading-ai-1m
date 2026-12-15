@@ -4,3 +4,5 @@ requests
 altair
 streamlit-autorefresh
 websocket-client
+scikit-learn>=1.4,<2
+numpy

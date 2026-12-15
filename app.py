@@ -11,7 +11,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 4.0")
+st.title("📈 Trading AI 1M · 5.0")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -315,6 +315,7 @@ if st.button("Avvia test storico 5.000 candele", key="run_research"):
         # Avoid potentially provisional recent bars in historical research.
         raw=raw[raw.datetime+pd.Timedelta(minutes=3)<=pd.Timestamp.now(tz="UTC")]
         st.session_state["research_result"]=(symbol,research_report(raw))
+        st.session_state["ml_raw"]=raw; st.session_state["ml_symbol"]=symbol
     except ValueError as e:
         st.error("Test non completato: " + (str(e) if str(e).startswith(("Servono almeno","Il fornitore")) else "formato dati non valido"))
     except Exception:
@@ -329,6 +330,126 @@ if "research_result" in st.session_state and st.session_state.research_result[0]
     st.caption("Accuratezza = corretti / (corretti + errati). Pari e WAIT esclusi dal denominatore; i pari sono mostrati separatamente. Nessun costo, spread, ritardo o prezzo eseguibile simulato. Il riferimento sempre rialzo aiuta a distinguere una tendenza del mercato da una possibile capacità predittiva. Il periodo di verifica non è un test in diretta e non va usato ripetutamente per scegliere i parametri.")
 else:
     st.info("Premi Avvia test storico per ottenere il confronto; non si aggiorna automaticamente e non consuma crediti aggiuntivi finché non lo richiedi.")
+
+# Independent ML research only. No live model or orders.
+def ml_features(raw):
+    import numpy as np
+    z = raw.sort_values('datetime').drop_duplicates('datetime').dropna(subset=['open','high','low','close']).copy().reset_index(drop=True)
+    z = z[(z[['open','high','low','close']] > 0).all(axis=1)].reset_index(drop=True)
+    # Reset rolling features at every gap; do not pretend weekend/missing data is contiguous.
+    seg = z.datetime.diff().ne(pd.Timedelta(minutes=1)).cumsum()
+    blocks=[]
+    for _, g in z.groupby(seg, sort=False):
+        g=g.copy(); c=g.close; r=np.log(c).diff()
+        for k in (1,2,3,5,10,15,30): g[f'ret{k}']=np.log(c/c.shift(k))
+        for k in (5,15,30,60):
+            g[f'vol{k}']=r.rolling(k).std()
+            g[f'trend{k}']=c/c.ewm(span=k,adjust=False,min_periods=k).mean()-1
+            lo=g.low.rolling(k).min(); hi=g.high.rolling(k).max()
+            g[f'range_pos{k}']=(c-lo)/(hi-lo).replace(0,np.nan)
+        g['body']=(c-g.open)/g.open
+        g['range']=(g.high-g.low)/g.open
+        g['upper_wick']=(g.high-g[['open','close']].max(axis=1))/g.open
+        g['lower_wick']=(g[['open','close']].min(axis=1)-g.low)/g.open
+        g['hour_sin']=np.sin(2*np.pi*(g.datetime.dt.hour*60+g.datetime.dt.minute)/1440)
+        g['hour_cos']=np.cos(2*np.pi*(g.datetime.dt.hour*60+g.datetime.dt.minute)/1440)
+        g['next_delta']=c.shift(-1)-c
+        g['target_time']=g.datetime.shift(-1)
+        blocks.append(g)
+    if not blocks: raise ValueError('Nessuna candela valida.')
+    z=pd.concat(blocks,ignore_index=True)
+    features=[x for x in z.columns if x.startswith(('ret','vol','trend','range_pos'))]+['body','range','upper_wick','lower_wick','hour_sin','hour_cos']
+    z=z.replace([np.inf,-np.inf],np.nan).dropna(subset=features+['next_delta','target_time']).reset_index(drop=True)
+    return z,features
+
+def ml_report(raw):
+    import numpy as np
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    z, cols=ml_features(raw)
+    if len(z)<1000: raise ValueError('Servono almeno 1.000 esempi consecutivi validi dopo il riscaldamento degli indicatori.')
+    a,b=int(len(z)*.6),int(len(z)*.8)
+    # Purge labels crossing boundaries. Train and validation never see holdout labels.
+    train=z.iloc[:a].copy(); val=z.iloc[a:b].copy(); test=z.iloc[b:].copy()
+    train=train[train.target_time<val.datetime.iloc[0]]
+    val=val[val.target_time<test.datetime.iloc[0]]
+    fit=train[train.next_delta!=0]
+    y=(fit.next_delta>0).astype(int)
+    if y.nunique()!=2: raise ValueError('Il campione di addestramento non contiene entrambe le direzioni.')
+    majority=1 if y.mean()>=.5 else -1
+    models={
+      'Regressione logistica':make_pipeline(StandardScaler(),LogisticRegression(C=.1,max_iter=500)),
+      'Random forest':RandomForestClassifier(n_estimators=100,max_depth=5,min_samples_leaf=40,random_state=42,n_jobs=1),
+      'Gradient boosting':HistGradientBoostingClassifier(max_iter=70,max_leaf_nodes=7,min_samples_leaf=40,l2_regularization=2,random_state=42)
+    }
+    def preds(p,threshold):
+        return np.where(p>=threshold,1,np.where(p<=1-threshold,-1,0))
+    def metric(frame,pred):
+        actual=np.sign(frame.next_delta.to_numpy()); active=pred!=0; valid=active & (actual!=0)
+        n=int(valid.sum()); wins=int(((actual==pred)&valid).sum()); losses=n-wins
+        up=int(((actual==1)&valid).sum()); down=n-up
+        ref=up if majority==1 else down
+        return {'n':n,'wins':wins,'losses':losses,'ties':int((active&(actual==0)).sum()),'coverage':float(active.mean()),'acc':wins/n if n else None,'ref':ref/n if n else None,'up':up/n if n else None,'down':down/n if n else None}
+    candidates=[]
+    for name,m in models.items():
+        m.fit(fit[cols],y)
+        p=m.predict_proba(val[cols])[:,1]
+        for threshold in (.5,.55,.60):
+            v=metric(val,preds(p,threshold))
+            if v['n']>=100 and v['coverage']>=.15:
+                # Selection on validation only; compare with strongest simple direction on identical rows.
+                candidates.append((v['acc']-max(v['up'],v['down']),v['n'],name,threshold,v))
+    if not candidates: raise ValueError('Nessun modello ha almeno 100 esiti valutabili e copertura del 15% in validazione.')
+    _,_,name,th,v=max(candidates,key=lambda x:(x[0],x[1]))
+    selected=models[name]
+    # Only the single preselected model is evaluated on the final holdout.
+    p=selected.predict_proba(test[cols])[:,1]
+    direction=preds(p,th); t=metric(test,direction)
+    allref=metric(test,np.full(len(test),majority))
+    def pc(x): return round(100*x,2) if x is not None else None
+    summary=pd.DataFrame([{'Modello':name,'Soglia interna':th,'Campione':part,'Valutabili':m['n'],'Corretti':m['wins'],'Errati':m['losses'],'Pari':m['ties'],'Copertura (%)':pc(m['coverage']),'Accuratezza (%)':pc(m['acc']),'Rif. maggioranza train (%)':pc(m['ref']),'Sempre rialzo, stessi istanti (%)':pc(m['up']),'Sempre ribasso, stessi istanti (%)':pc(m['down'])} for part,m in [('Validazione',v),('Test finale',t)]])
+    details=pd.DataFrame({'Candela UTC':test.datetime.astype(str).to_numpy(),'Esito UTC':test.target_time.astype(str).to_numpy(),'Variazione successiva':test.next_delta.to_numpy(),'Direzione modello':np.where(direction==1,'Rialzo',np.where(direction==-1,'Ribasso','WAIT'))})
+    return summary, details, len(z), len(fit), len(val), len(test), str(test.datetime.iloc[0]),str(test.datetime.iloc[-1]), pc(allref['acc'])
+
+st.subheader('Laboratorio machine learning — 5.0')
+st.caption('Tre modelli reali, solo ricerca storica. Divisione cronologica 60% addestramento, 20% validazione, 20% verifica finale. La soglia è scelta in validazione, non sul test. Nessun segnale live viene modificato.')
+if st.button('Avvia laboratorio IA',key='run_ml'):
+    try:
+        raw=st.session_state.get('ml_raw')
+        if raw is None or st.session_state.get('ml_symbol')!=symbol:
+            resp=requests.get('https://api.twelvedata.com/time_series',params={'symbol':symbol,'interval':'1min','outputsize':5000,'timezone':'UTC','apikey':api_key},timeout=30)
+            resp.raise_for_status(); payload=resp.json()
+            if 'values' not in payload: raise ValueError('Il fornitore non ha restituito le candele richieste.')
+            raw=pd.DataFrame(payload['values']); raw['datetime']=pd.to_datetime(raw.datetime,utc=True)
+            for col in ('open','high','low','close'): raw[col]=pd.to_numeric(raw[col],errors='coerce')
+            raw=raw[raw.datetime+pd.Timedelta(minutes=3)<=pd.Timestamp.now(tz='UTC')]
+            st.session_state['ml_raw']=raw; st.session_state['ml_symbol']=symbol
+        with st.spinner('Addestramento e verifica cronologica…'):
+            st.session_state['ml_result']=(symbol,ml_report(raw))
+    except ValueError as exc:
+        st.error('Test non completato: '+str(exc) if str(exc).startswith(('Servono','Il fornitore','Nessun','Nessuna','Il campione')) else 'Test non completato: dati non validi.')
+    except Exception:
+        st.error('Test non completato. Verifica le dipendenze e il collegamento dati.')
+if 'ml_result' in st.session_state and st.session_state.ml_result[0]==symbol:
+    summary,details,total,ntrain,nval,ntest,start,end,baseline=st.session_state.ml_result[1]
+    st.write(f'Esempi validi: {total} · addestramento senza pari: {ntrain} · validazione: {nval} · test: {ntest}')
+    st.caption('Periodo test UTC: '+start+' — '+end)
+    st.dataframe(summary,use_container_width=True,hide_index=True)
+    final=summary.iloc[-1]
+    if final['Valutabili']:
+        st.metric('Accuratezza test finale',f"{final['Accuratezza (%)']:.1f}%")
+        st.write(f"Esiti valutabili: {final['Valutabili']} · Corretti: {final['Corretti']} · Errati: {final['Errati']}")
+        st.caption(f'Riferimento maggioranza addestramento su tutto il test: {baseline}%')
+        if final['Valutabili']<100 or final['Accuratezza (%)']<=max(final['Sempre rialzo, stessi istanti (%)'],final['Sempre ribasso, stessi istanti (%)']):
+            st.warning('Nessun vantaggio dimostrato rispetto ai riferimenti semplici, oppure campione troppo piccolo.')
+        else:
+            st.info('Risultato preliminare superiore ai riferimenti sul campione. Non dimostra robustezza o redditività.')
+    st.download_button('Esporta risultati IA CSV',summary.to_csv(index=False).encode(),'risultati_ia.csv','text/csv')
+    st.download_button('Esporta dettagli test IA CSV',details.to_csv(index=False).encode(),'dettagli_test_ia.csv','text/csv')
+    st.caption('I periodi possono sovrapporsi ai test precedenti: la verifica non è un campione completamente nuovo rispetto all’intero progetto. Servono dati futuri indipendenti. Pari esclusi dall’accuratezza; WAIT escluso. Le soglie non sono probabilità calibrate. Nessun costo o prezzo eseguibile; nessun ordine reale.')
+
 
 st.subheader("Grafico — ultime 100 candele")
 plot = d[["datetime", "close", "ema9", "ema21"]].tail(100).melt(id_vars="datetime", var_name="Serie", value_name="Prezzo")
