@@ -2,6 +2,7 @@
 import os
 os.environ.setdefault("OMP_NUM_THREADS","1")
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 import pandas as pd
@@ -9,7 +10,7 @@ import requests
 from core import Feed, frozen_gradient, ml_features, make_signal, indicators
 from research import validate
 
-DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx63'
+DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx64'
 AGE=3
 minute=pd.Timedelta('1min')
 
@@ -29,6 +30,8 @@ def database(path):
       slot INTEGER PRIMARY KEY, model TEXT, issued REAL, signal TEXT, reason TEXT,
       score REAL, traditional TEXT, entry REAL, entry_ts REAL, entry_rx REAL,
       due REAL, outcome TEXT, exit REAL, exit_ts REAL, exit_rx REAL);
+    CREATE TABLE IF NOT EXISTS diagnostics(at REAL, cause TEXT);
+    CREATE TABLE IF NOT EXISTS progress(slot INTEGER PRIMARY KEY, live INTEGER, history INTEGER, missing INTEGER);
     CREATE TABLE IF NOT EXISTS health(id INTEGER PRIMARY KEY, updated REAL,status TEXT,connections INTEGER);
     """)
     return db
@@ -56,7 +59,26 @@ def settle(db,now):
                    (outcome,*(q or (None,None,None)),slot))
 
 
-def forecast(events,slot,exp):
+def fetch_history(key):
+    response=requests.get('https://api.twelvedata.com/time_series',params=dict(
+        symbol='EUR/USD',interval='1min',outputsize=125,timezone='UTC',apikey=key),timeout=12)
+    if not response.ok:
+        raise ValueError('HTTP')
+    data=validate(pd.DataFrame(response.json()['values']))
+    return data,utc()
+
+
+def merge_history(cache,data,received):
+    # Every candidate has a known first availability. Never use provisional bars.
+    for row in data.tail(125).itertuples():
+        if row.datetime+3*minute<=received:
+            cache.setdefault(row.datetime,(received,[row.open,row.high,row.low,row.close]))
+    for k in list(cache):
+        if k<received-130*minute:
+            del cache[k]
+
+
+def forecast(events,slot,exp,history=None,stats=None):
     # Only observations available by the boundary. Never revise closed bars.
     rows={}
     for t,p,r in events:
@@ -72,15 +94,30 @@ def forecast(events,slot,exp):
         a[3]=p
         a[6]=max(a[6],(t-a[5]).total_seconds())
         a[5]=t
+    history=history or {}
     bars=[]
+    live=rest=missing=0
     for i in range(1,121):
         k=slot-i*minute
         a=rows.get(k)
-        if not a or (a[4]-k).total_seconds()>15 or (k+minute-a[5]).total_seconds()>15 or a[6]>15:
+        if a and (a[4]-k).total_seconds()<=15 and (k+minute-a[5]).total_seconds()<=15 and a[6]<=15:
+            prices=a[:4]
+            if i<=61:
+                live+=1
+        elif i>=3 and k in history and k+3*minute<=history[k][0]<=slot:
+            prices=history[k][1]
+            if i<=61:
+                rest+=1
+        elif i<=61:
+            missing+=1
+            continue
+        else:
             break
-        bars.append([k,*a[:4]])
-    if len(bars)<61:
-        return None,None,f'Minuti continui {len(bars)}/61'
+        bars.append([k,*prices])
+    if stats is not None:
+        stats.update(live=live,history=rest,missing=missing)
+    if missing:
+        return None,None,f'Indicatori {61-missing}/61 · mancano {missing} minuti validi'
     raw=pd.DataFrame(bars[::-1],columns=['datetime','open','high','low','close'])
     z,cols=ml_features(raw,False)
     if z.empty or z.datetime.iloc[-1]!=slot-minute:
@@ -101,7 +138,7 @@ def record(db,slot,exp,score,trad,note,last,now):
             note='Soglia non raggiunta'
     quote=(last[1],last[0].timestamp(),last[2].timestamp()) if signal!='WAIT' else (None,)*3
     db.execute("""INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)""",
-        (int(slot.timestamp()),'RX63-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
+        (int(slot.timestamp()),'RX64-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
          'Attesa' if signal!='WAIT' else 'WAIT'))
 
 
@@ -124,19 +161,35 @@ def training(path,key):
 def run(path,key,stop=None):
     db=database(path)
     feed=None
+    pool=ThreadPoolExecutor(max_workers=1)
     try:
         exp=training(path,key)
+        history={}
+        seed=validate(pd.read_csv(str(path)+'.csv',float_precision='round_trip'))
+        merge_history(history,seed,exp['created'])
+        pending=None
+        last_request=-1000
         feed=Feed(key,'EUR/USD')
         previous=None
         last_health=0
         while stop is None or not stop.is_set():
             with feed.lock:
+                logs=list(feed.log)
+                feed.log.clear()
                 batch=list(feed.events)
                 feed.events.clear()
                 status,connections=feed.status,feed.connections
                 now=utc()
             slot=now.floor('min')
             with db:
+                if pending is not None and pending.done():
+                    try:
+                        merge_history(history,*pending.result())
+                        logs.append((now.timestamp(),"Storico ricevuto"))
+                    except Exception:
+                        logs.append((now.timestamp(),"Recupero storico fallito"))
+                    pending=None
+                db.executemany("INSERT INTO diagnostics VALUES(?,?)",logs)
                 db.executemany('INSERT INTO ticks(ts,price,received) VALUES(?,?,?)',
                     [(t.timestamp(),p,r.timestamp()) for t,p,r in batch])
                 settle(db,now.timestamp())
@@ -149,7 +202,13 @@ def run(path,key,stop=None):
                     records=db.execute('SELECT ts,price,received FROM ticks WHERE received>=? ORDER BY id',
                         (max(exp['created'].ceil('min').timestamp(),slot.timestamp()-7200),)).fetchall()
                     events=[(pd.Timestamp(t,unit='s',tz='UTC'),p,pd.Timestamp(r,unit='s',tz='UTC')) for t,p,r in records]
-                    score,trad,note=forecast(events,slot,exp)
+                    stats={}
+                    score,trad,note=forecast(events,slot,exp,history,stats)
+                    db.execute('INSERT OR IGNORE INTO progress VALUES(?,?,?,?)',
+                        (slot.timestamp(),stats['live'],stats['history'],stats['missing']))
+                    if stats['missing'] and pending is None and time.monotonic()-last_request>=185:
+                        pending=pool.submit(fetch_history,key)
+                        last_request=time.monotonic()
                     with feed.lock:
                         last=feed.events[-1] if feed.events else (events[-1] if events else None)
                         issued=utc().timestamp()
@@ -159,6 +218,7 @@ def run(path,key,stop=None):
                     previous=slot
             time.sleep(.25)
     finally:
+        pool.shutdown(wait=False)
         if feed:
             feed.close()
         db.close()

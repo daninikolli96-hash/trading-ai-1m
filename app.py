@@ -11,7 +11,7 @@ from worker import DB, database, run
 
 st.set_page_config(page_title='EUR/USD · 60 s',layout='centered')
 st.title('EUR/USD · 60 s')
-st.caption('6.3 · Solo simulazione · Nessun ordine')
+st.caption('6.4 · Solo simulazione · Nessun ordine')
 st.info("60 s misurati sul server dalla ricezione. La latenza di mercato resta da verificare.")
 external=os.getenv('FX_EXTERNAL')=='1'
 
@@ -42,6 +42,11 @@ def service63(path):
     return Service()
 
 
+@st.cache_resource
+def service64(path):
+    return Service()
+
+
 path=DB
 if not external:
     key=os.getenv('TWELVE_DATA_API_KEY') or st.text_input('Chiave Twelve Data',type='password')
@@ -49,7 +54,9 @@ if not external:
         st.info('Inserisci la chiave esistente per accedere al registro.')
         st.stop()
     path='data/rx63-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
-    svc=service63(path)
+    old=service63(path)
+    path=path.replace('rx63-','rx64-')
+    svc=service64(path)
     if svc.thread and svc.thread.is_alive():
         if st.button('Ferma simulazione'):
             svc.stop.set()
@@ -57,6 +64,7 @@ if not external:
         if getattr(svc,'error',False):
             st.error('Verifica chiave, disponibilità dello storico e spazio su disco.')
         if st.button('Avvia simulazione',type='primary'):
+            old.stop.set()
             svc.start(path,key)
             st.rerun()
     st.caption('Registro locale. Sopravvive alla chiusura di Safari finché il server conserva il disco. Su Community Cloud il processo può sospendersi e i dati possono andare persi.')
@@ -67,6 +75,8 @@ def dashboard():
     db=database(path)
     try:
         h=db.execute('SELECT updated,status,connections FROM health').fetchone()
+        progress=db.execute('SELECT live,history,missing FROM progress ORDER BY slot DESC LIMIT 1').fetchone()
+        logs=pd.read_sql_query("SELECT * FROM diagnostics ORDER BY at DESC LIMIT 100",db)
         d=pd.read_sql_query('SELECT * FROM decisions ORDER BY slot DESC',db)
         q=pd.read_sql_query('SELECT ts,price,received FROM ticks WHERE received>=? ORDER BY id',db,
                             params=(time.time()-300,))
@@ -84,7 +94,21 @@ def dashboard():
         else:
             st.write('WAIT · In attesa del prossimo calcolo')
     if h:
-        st.caption(f'{h[1]} · Connessioni {h[2]} · Prima previsione dopo almeno 61 minuti completi di dati validi.')
+        st.caption(f'{h[1]} · Connessioni aperte dall’avvio {h[2]}')
+    if active and progress:
+        live,history,missing=progress
+        st.progress((61-missing)/61,text=f'Indicatori · {61-missing}/61 minuti validi')
+        st.caption(f'Diretta {live} · Storico {history} · Mancanti {missing}')
+        if missing:
+            st.caption('Recupero automatico. Servono almeno 2 minuti completi in diretta. Il tempo dipende dalle pause e dallo storico disponibile.')
+        else:
+            st.caption('Finestra completa. Un segnale richiede anche dati recenti e il superamento della soglia.')
+        st.caption(f'Prossimo controllo tra circa {60-int(now)%60} s')
+    if not logs.empty:
+        with st.expander('Connessioni e recuperi'):
+            logs['at']=pd.to_datetime(logs['at'],unit='s',utc=True)
+            st.dataframe(logs.rename(columns={'at':'Ora UTC','cause':'Evento'}),hide_index=True)
+            st.download_button('Scarica eventi',logs.to_csv(index=False),'eventi.csv')
     if len(q):
         pause=now-q.received.iloc[-1]
         st.metric('Ultima ricezione',f'{pause:.1f} s fa')
@@ -96,7 +120,7 @@ def dashboard():
             if len(q)>1:
                 st.write(f'Intervallo mediano {gaps.median():.1f} s · Pausa massima {gaps.max():.1f} s')
             st.write(f'Orari al minuto esatto {q.ts.mod(60).eq(0).mean():.1%}')
-            st.caption("Gli orari al minuto non permettono di misurare il ritardo effettivo. Una pausa oltre 15 s dentro una candela interrompe la sequenza.")
+            st.caption("Gli orari al minuto non permettono di misurare il ritardo effettivo. Oltre 15 s di pausa nella candela, il bot attende il recupero dallo storico. Ingresso e verifica usano solo quotazioni in diretta.")
             st.download_button('Diagnostica CSV',q.to_csv(index=False),'tick.csv')
     if d.empty:
         return

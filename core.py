@@ -48,6 +48,7 @@ def make_signal(row):
 class Feed:
     def __init__(self, key, pair):
         self.lock = threading.Lock()
+        self.log = deque(maxlen=200)
         self.ticks = {}
         self.events = deque(maxlen=20000)
         self.status = "Connessione in corso"
@@ -74,7 +75,19 @@ class Feed:
             self.status = "Connesso; attesa sottoscrizione"
             self.last_heartbeat = time.monotonic()
         ws.send(json.dumps({"action":"subscribe","params":{"symbols":self.pair}}))
-    def on_close(self, *args):
+    def diagnostic(self,kind):
+        with self.lock:
+            self.log.append((time.time(),kind))
+    def on_error(self,ws,error):
+        # Do not log arbitrary provider text, URLs or credentials.
+        code=getattr(error,'status_code',None)
+        label=type(error).__name__
+        if isinstance(code,int):
+            label+=f' HTTP {code}'
+        self.diagnostic(label)
+        self.set_status("Errore di connessione")
+    def on_close(self, ws, code=None, reason=None):
+        self.diagnostic("Chiusura "+(str(code) if isinstance(code,int) else "senza codice"))
         with self.lock:
             self.online=False
             self.status="Connessione chiusa"
@@ -83,12 +96,12 @@ class Feed:
         while not self.stop:
             ws=websocket.WebSocketApp("wss://ws.twelvedata.com/v1/quotes/price?apikey=" + quote(self.key,safe=""),
                 on_open=self.on_open, on_message=self.message,
-                on_error=lambda ws,e:self.set_status("Errore di connessione"), on_close=self.on_close)
+                on_error=self.on_error, on_close=self.on_close)
             self.ws=ws
             try:
                 ws.run_forever(ping_interval=20,ping_timeout=10)
-            except Exception:
-                self.set_status("Errore di connessione")
+            except Exception as error:
+                self.on_error(ws,error)
             with self.lock: self.online=False
             if self.stop: break
             if time.monotonic()-getattr(self,"opened",time.monotonic())>60: backoff=2
@@ -102,6 +115,7 @@ class Feed:
             time.sleep(1)
             ws=self.ws
             if self.online and ws is not None and time.monotonic()-self.last_seen>120:
+                self.diagnostic("Nessuna quotazione da 120 s")
                 ws.close()
                 continue
             if self.online and ws is not None and time.monotonic()-self.last_heartbeat>=10:
@@ -109,6 +123,7 @@ class Feed:
                     ws.send(json.dumps({"action":"heartbeat"}))
                     self.last_heartbeat=time.monotonic()
                 except Exception:
+                    self.diagnostic("Invio heartbeat fallito")
                     ws.close()
         self.close()
     def message(self,ws,msg):
@@ -131,7 +146,10 @@ class Feed:
                     a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
                     if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
             elif x.get("event")=="subscribe-status":
-                self.set_status("Sottoscrizione: "+str(x.get("status","ricevuta")))
+                state=x.get("status")
+                if state!="ok":
+                    self.diagnostic("Sottoscrizione non confermata")
+                self.set_status("Sottoscrizione confermata" if state=="ok" else "Controllare sottoscrizione")
         except Exception: self.set_status("Messaggio non interpretabile")
 
 def research_frame(raw):

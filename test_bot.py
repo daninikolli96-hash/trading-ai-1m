@@ -152,3 +152,60 @@ class Test(unittest.TestCase):
         result=reference_check(a,b)
         self.assertAlmostEqual(result.pip_abs.iloc[0],1.)
         self.assertTrue(pd.isna(result.ref.iloc[1]))
+
+    def test_seed_and_gaps(self):
+        from worker import merge_history
+        exp=frozen_gradient(bars(),self.slot)
+        d=bars().tail(125).copy()
+        d.datetime=pd.date_range(end=self.slot,periods=125,freq='min')
+        cache={}
+        merge_history(cache,d,self.slot)
+        self.assertEqual(max(cache),self.slot-3*minute)
+        times=pd.date_range(self.slot-2*minute,self.slot,freq='2s',inclusive='left')
+        events=[(r.floor('min'),1+.001*np.sin(i),r) for i,r in enumerate(times)]
+        stats={}
+        self.assertIsNotNone(forecast(events,self.slot,exp,cache,stats)[0])
+        self.assertEqual(stats,dict(live=2,history=59,missing=0))
+        self.assertIsNone(forecast(events[:3]+events[14:],self.slot,exp,cache)[0])
+        self.assertIsNone(forecast(events[:30],self.slot,exp,cache)[0])
+        later={}
+        merge_history(later,d,self.slot+minute)
+        self.assertIsNone(forecast(events,self.slot,exp,later)[0])
+        self.assertIsNone(forecast([],self.slot,exp,cache)[0])
+
+    def test_no_secret(self):
+        from core import Feed
+        with patch('threading.Thread.start'):
+            feed=Feed('PRIVATE_MARKER','EUR/USD')
+            feed.on_error(None,ValueError('PRIVATE_MARKER'))
+            feed.on_close(None,1008,'PRIVATE_MARKER')
+            self.assertNotIn('PRIVATE_MARKER',str(feed.log))
+            self.assertIn('1008',str(feed.log))
+
+    def test_worker_end_to_end(self):
+        import threading
+        import worker
+        from collections import deque
+        from types import SimpleNamespace
+        d=bars().tail(125).copy()
+        d.datetime=pd.date_range(end=self.slot,periods=125,freq='min')
+        d.to_csv(self.path+'.csv',index=False)
+        clock=[self.slot]
+        stop=threading.Event()
+        feed=SimpleNamespace(lock=threading.Lock(),log=deque(),events=deque(),status='test',connections=1,online=True,close=lambda:None)
+        class Model:
+            def predict_proba(self,x):
+                return np.array([[.2,.8]])
+        def step(_):
+            if clock[0]>=self.slot+7*minute:
+                stop.set()
+                return
+            clock[0]+=pd.Timedelta(seconds=2)
+            r=clock[0]
+            feed.events.append((r.floor('min'),1+(r-self.slot).total_seconds()*.00001,r))
+        exp=dict(created=self.slot,id='test',cols=ml_features(bars())[1],model=Model())
+        with patch.object(worker,'Feed',return_value=feed),patch.object(worker,'training',return_value=exp),patch.object(worker,'fetch_history',side_effect=lambda key:(d,clock[0])) as fetch,patch.object(worker,'utc',side_effect=lambda:clock[0]),patch.object(worker.time,'monotonic',side_effect=lambda:clock[0].timestamp()),patch.object(worker.time,'sleep',side_effect=step):
+            worker.run(self.path,'example',stop)
+        self.assertEqual(fetch.call_count,2)
+        outcome=self.db.execute("SELECT due-issued,outcome FROM decisions WHERE signal='BUY' ORDER BY slot LIMIT 1").fetchone()
+        self.assertEqual(outcome,(60.,'Corretta'))
