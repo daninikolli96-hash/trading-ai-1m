@@ -159,6 +159,30 @@ def training(path,key):
 
 
 def run(path,key,stop=None):
+    # Linux advisory lock, shared by processes on this host using the same volume.
+    import fcntl
+    import hashlib
+    folder=Path(path).parent
+    folder.mkdir(parents=True,exist_ok=True)
+    name=hashlib.sha256(key.strip().encode()).hexdigest()
+    with (folder/(name+'.lock')).open('a') as lease:
+        try:
+            fcntl.flock(lease,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        collect(path,key.strip(),stop)
+        return True
+
+
+def entry_note(online,prices,note):
+    if not online:
+        return "Disconnesso"
+    if not prices:
+        return "Attesa del primo prezzo della connessione"
+    return note
+
+
+def collect(path,key,stop=None):
     db=database(path)
     feed=None
     pool=ThreadPoolExecutor(max_workers=1)
@@ -189,6 +213,8 @@ def run(path,key,stop=None):
                     except Exception:
                         logs.append((now.timestamp(),"Recupero storico fallito"))
                     pending=None
+                if logs:
+                    db.execute("DELETE FROM diagnostics WHERE at<?",(now.timestamp()-7*86400,))
                 db.executemany("INSERT INTO diagnostics VALUES(?,?)",logs)
                 db.executemany('INSERT INTO ticks(ts,price,received) VALUES(?,?,?)',
                     [(t.timestamp(),p,r.timestamp()) for t,p,r in batch])
@@ -212,8 +238,7 @@ def run(path,key,stop=None):
                     with feed.lock:
                         last=feed.events[-1] if feed.events else (events[-1] if events else None)
                         issued=utc().timestamp()
-                        if not feed.online:
-                            note='Disconnesso'
+                        note=entry_note(feed.online,feed.prices,note)
                     record(db,slot,exp,score,trad,note,last,issued)
                     previous=slot
             time.sleep(.25)

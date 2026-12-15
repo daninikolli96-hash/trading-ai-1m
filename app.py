@@ -11,7 +11,7 @@ from worker import DB, database, run
 
 st.set_page_config(page_title='EUR/USD · 60 s',layout='centered')
 st.title('EUR/USD · 60 s')
-st.caption('6.4 · Solo simulazione · Nessun ordine')
+st.caption('6.5 · Solo simulazione · Nessun ordine')
 st.info("60 s misurati sul server dalla ricezione. La latenza di mercato resta da verificare.")
 external=os.getenv('FX_EXTERNAL')=='1'
 
@@ -28,13 +28,19 @@ class Service:
                 return
             self.stop.clear()
             self.error=False
+            self.busy=False
             def task():
                 try:
-                    run(path,key,self.stop)
+                    self.busy=run(path,key,self.stop) is False
                 except Exception:
                     self.error=True
             self.thread=threading.Thread(target=task,daemon=True)
             self.thread.start()
+
+
+@st.cache_resource
+def service(path):
+    return Service()
 
 
 @st.cache_resource
@@ -47,24 +53,42 @@ def service64(path):
     return Service()
 
 
+@st.cache_resource
+def service65(path):
+    return Service()
+
+
 path=DB
 if not external:
     key=os.getenv('TWELVE_DATA_API_KEY') or st.text_input('Chiave Twelve Data',type='password')
+    key=key.strip()
     if not key:
         st.info('Inserisci la chiave esistente per accedere al registro.')
         st.stop()
     path='data/rx63-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
+    legacy=service(path.replace('rx63-',''))
     old=service63(path)
     path=path.replace('rx63-','rx64-')
-    svc=service64(path)
-    if svc.thread and svc.thread.is_alive():
+    prior=service64(path)
+    svc=service65(path)
+    running=bool(svc.thread and svc.thread.is_alive())
+    if running:
         if st.button('Ferma simulazione'):
             svc.stop.set()
+            st.info('Arresto in corso…')
     else:
+        if getattr(svc,'busy',False):
+            st.info('Un altro processo gestisce già questa chiave sul server.')
         if getattr(svc,'error',False):
             st.error('Verifica chiave, disponibilità dello storico e spazio su disco.')
         if st.button('Avvia simulazione',type='primary'):
-            old.stop.set()
+            for previous in (legacy,old,prior):
+                previous.stop.set()
+                if previous.thread and previous.thread.is_alive():
+                    previous.thread.join(timeout=5)
+                    if previous.thread.is_alive():
+                        st.warning("Arresto della versione precedente in corso. Riprova tra poco.")
+                        st.stop()
             svc.start(path,key)
             st.rerun()
     st.caption('Registro locale. Sopravvive alla chiusura di Safari finché il server conserva il disco. Su Community Cloud il processo può sospendersi e i dati possono andare persi.')
@@ -72,6 +96,8 @@ if not external:
 
 @st.fragment(run_every='3s')
 def dashboard():
+    if not external and running!=bool(svc.thread and svc.thread.is_alive()):
+        st.rerun()
     db=database(path)
     try:
         h=db.execute('SELECT updated,status,connections FROM health').fetchone()
@@ -105,6 +131,10 @@ def dashboard():
             st.caption('Finestra completa. Un segnale richiede anche dati recenti e il superamento della soglia.')
         st.caption(f'Prossimo controllo tra circa {60-int(now)%60} s')
     if not logs.empty:
+        recent_logs=logs[logs['at']>=now-300]
+        count=int(recent_logs.cause.str.startswith('Chiusura ').sum())
+        if count:
+            st.warning(f'{count} chiusure registrate negli ultimi 5 minuti. Riconnessione automatica attiva durante la simulazione.')
         with st.expander('Connessioni e recuperi'):
             logs['at']=pd.to_datetime(logs['at'],unit='s',utc=True)
             st.dataframe(logs.rename(columns={'at':'Ora UTC','cause':'Evento'}),hide_index=True)
@@ -137,7 +167,7 @@ def dashboard():
         if len(a):
             hit=(a.traditional=='BUY')==(a.exit>a.entry)
             st.write(f'Sui {len(a)} segnali comuni · Indicatori {hit.mean():.1%} · IA {(a.outcome=="Corretta").mean():.1%}')
-    st.caption('Modello '+g.model.iloc[0]+' · Esclusi pari, attese e casi non verificabili. Ultimo prezzo noto ai due istanti, età massima 3 s.')
+    st.caption('Registro condiviso 6.4 e 6.5 · Modello '+g.model.iloc[0]+' · Esclusi pari, attese e casi non verificabili. Ultimo prezzo noto ai due istanti, età massima 3 s.')
     with st.expander("Confronti per giornata"):
         from research import daily_interval
         st.caption("Differenza di accuratezza, intervallo esplorativo al 95% ricampionando giorni UTC. Minimo 20 giorni valutabili per confronto.")

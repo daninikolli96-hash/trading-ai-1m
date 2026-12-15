@@ -192,7 +192,7 @@ class Test(unittest.TestCase):
         d.to_csv(self.path+'.csv',index=False)
         clock=[self.slot]
         stop=threading.Event()
-        feed=SimpleNamespace(lock=threading.Lock(),log=deque(),events=deque(),status='test',connections=1,online=True,close=lambda:None)
+        feed=SimpleNamespace(lock=threading.Lock(),log=deque(),events=deque(),status='test',connections=1,prices=2,online=True,close=lambda:None)
         class Model:
             def predict_proba(self,x):
                 return np.array([[.2,.8]])
@@ -209,3 +209,59 @@ class Test(unittest.TestCase):
         self.assertEqual(fetch.call_count,2)
         outcome=self.db.execute("SELECT due-issued,outcome FROM decisions WHERE signal='BUY' ORDER BY slot LIMIT 1").fetchone()
         self.assertEqual(outcome,(60.,'Corretta'))
+
+    def test_retry_healthy(self):
+        from core import retry_delay
+        self.assertEqual([retry_delay(p,30,8) for p in (1,2,4,8,16,30)],[2]*6)
+        self.assertEqual(retry_delay(30,30,8,True),60)
+
+    def test_retry_no_data(self):
+        from core import retry_delay
+        p=1
+        retries=[]
+        for _ in range(6):
+            p=retry_delay(p,2,0)
+            retries.append(p)
+        self.assertEqual(retries,[2,4,8,16,30,30])
+
+    def test_singleton(self):
+        import worker
+        with patch.object(worker,'collect',side_effect=lambda *args: self.assertFalse(worker.run(self.path,'example'))) as collect:
+            self.assertTrue(worker.run(self.path,' example '))
+            self.assertEqual(collect.call_count,1)
+
+    def test_socket_diagnostics(self):
+        from core import Feed
+        from unittest.mock import Mock
+        with patch('threading.Thread.start'):
+            feed=Feed('PRIVATE_MARKER','EUR/USD')
+            ws=Mock()
+            feed.on_open(ws)
+            feed.on_pong(ws,b'')
+            feed.on_close(ws,1008,'PRIVATE_MARKER')
+            self.assertTrue(feed.restricted)
+            self.assertIn('1 pong',str(feed.log))
+            self.assertNotIn('PRIVATE_MARKER',str(feed.log))
+            feed.close()
+            self.assertTrue(feed.done.is_set())
+
+    def test_after_reconnect(self):
+        import json
+        from core import Feed
+        from worker import entry_note
+        from unittest.mock import Mock
+        with patch('threading.Thread.start'):
+            feed=Feed('PRIVATE_MARKER','EUR/USD')
+            ws=Mock()
+            feed.on_open(ws)
+            message=json.dumps(dict(event='price',symbol='EUR/USD',timestamp=self.t,price=1.1))
+            feed.message(ws,message)
+            self.assertFalse(entry_note(feed.online,feed.prices,''))
+            feed.on_close(ws)
+            self.assertTrue(entry_note(feed.online,feed.prices,''))
+            feed.on_open(ws)
+            self.assertTrue(entry_note(feed.online,feed.prices,''))
+            feed.message(ws,message)
+            self.assertFalse(entry_note(feed.online,feed.prices,''))
+            self.assertIn('pausa',str(feed.log))
+            feed.close()

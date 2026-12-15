@@ -45,6 +45,14 @@ def make_signal(row):
         return "SELL", min(90, 50 + abs(score)*13), " · ".join(reasons)
     return "WAIT", 0, " · ".join(reasons)
 
+def retry_delay(previous, duration, prices, restricted=False):
+    if restricted:
+        return 60
+    if prices >= 2 and duration >= 10:
+        return 2
+    return min(30, max(2, previous*2))
+
+
 class Feed:
     def __init__(self, key, pair):
         self.lock = threading.Lock()
@@ -55,6 +63,11 @@ class Feed:
         self.last = None
         self.active = time.monotonic()
         self.stop = False
+        self.done=threading.Event()
+        self.opened=None
+        self.prices=0
+        self.pongs=0
+        self.restricted=False
         self.ws = None
         self.key, self.pair = key, pair
         self.connections = 0
@@ -67,13 +80,19 @@ class Feed:
     def set_status(self,s):
         with self.lock: self.status=s
     def on_open(self, ws):
+        if self.stop:
+            ws.close()
+            return
         with self.lock:
             self.connections += 1
             self.opened = time.monotonic()
             self.last_seen = self.opened
+            self.prices=0
+            self.pongs=0
             self.online = True
             self.status = "Connesso; attesa sottoscrizione"
             self.last_heartbeat = time.monotonic()
+        self.diagnostic(f"Apertura {self.connections}")
         ws.send(json.dumps({"action":"subscribe","params":{"symbols":self.pair}}))
     def diagnostic(self,kind):
         with self.lock:
@@ -81,34 +100,50 @@ class Feed:
     def on_error(self,ws,error):
         # Do not log arbitrary provider text, URLs or credentials.
         code=getattr(error,'status_code',None)
+        if code in (401,403,429):
+            self.restricted=True
         label=type(error).__name__
         if isinstance(code,int):
             label+=f' HTTP {code}'
         self.diagnostic(label)
         self.set_status("Errore di connessione")
     def on_close(self, ws, code=None, reason=None):
-        self.diagnostic("Chiusura "+(str(code) if isinstance(code,int) else "senza codice"))
+        if code in (1008,1013):
+            self.restricted=True
+        duration=time.monotonic()-self.opened if self.opened is not None else 0
+        detail=str(code) if isinstance(code,int) else "senza codice"
+        self.diagnostic(f"Chiusura {detail} · {duration:.1f} s · {self.prices} prezzi · {self.pongs} pong")
         with self.lock:
             self.online=False
             self.status="Connessione chiusa"
+    def on_pong(self,ws,data):
+        self.pongs+=1
+
     def run(self):
-        backoff=2
+        backoff=1
         while not self.stop:
+            self.opened=None
+            self.prices=self.pongs=0
+            self.restricted=False
             ws=websocket.WebSocketApp("wss://ws.twelvedata.com/v1/quotes/price?apikey=" + quote(self.key,safe=""),
                 on_open=self.on_open, on_message=self.message,
-                on_error=self.on_error, on_close=self.on_close)
+                on_error=self.on_error, on_close=self.on_close,on_pong=self.on_pong)
             self.ws=ws
             try:
-                ws.run_forever(ping_interval=20,ping_timeout=10)
+                ws.run_forever(ping_interval=12,ping_timeout=8)
             except Exception as error:
                 self.on_error(ws,error)
             with self.lock: self.online=False
             if self.stop: break
-            if time.monotonic()-getattr(self,"opened",time.monotonic())>60: backoff=2
-            time.sleep(backoff)
-            backoff=min(backoff*2,30)
+            duration=time.monotonic()-self.opened if self.opened is not None else 0
+            backoff=retry_delay(backoff,duration,self.prices,self.restricted)
+            self.diagnostic(f"Nuovo tentativo tra {backoff} s")
+            if self.done.wait(backoff):
+                break
+
     def close(self):
         self.stop=True
+        self.done.set()
         if self.ws is not None: self.ws.close()
     def watch(self):
         while not self.stop:
@@ -139,14 +174,21 @@ class Feed:
                     if self.last is not None and t < self.last[0]: return
                     self.last_seen=time.monotonic()
                     self.last=(t,price); self.status="Prezzi ricevuti"
+                    previous=self.last_receipt
                     self.last_receipt=received
                     self.total_events+=1
+                    self.prices+=1
+                    if self.prices==1:
+                        gap=f" · pausa {(received-previous).total_seconds():.1f} s" if previous is not None else ""
+                        self.log.append((time.time(),f"Primo prezzo connessione {self.connections}{gap}"))
                     self.events.append((t,price,received))
                     a=self.ticks.setdefault(minute,[price,price,price,price])
                     a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
                     if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
             elif x.get("event")=="subscribe-status":
                 state=x.get("status")
+                if state=="error":
+                    self.restricted=True
                 if state!="ok":
                     self.diagnostic("Sottoscrizione non confermata")
                 self.set_status("Sottoscrizione confermata" if state=="ok" else "Controllare sottoscrizione")

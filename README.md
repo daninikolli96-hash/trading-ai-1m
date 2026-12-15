@@ -1,6 +1,6 @@
-# EUR/USD 6.4 · solo simulazione
+# EUR/USD 6.5 · solo simulazione
 
-Versione sperimentale derivata dalla 6.3 (82d2cbf). Nessuna API di broker. Questa variante è limitata a EUR/USD. La dashboard sostituisce le schermate di rischio, gli altri simboli e il grafico della 6.1. Non inserire mai chiavi nel repository. Usare un ambiente privato con accesso autenticato. Chi può accedere alla dashboard con chiave configurata sul server vede gli stessi risultati e può comandare il processo integrato.
+Versione sperimentale derivata dalla 6.4 (f2c4b11). Nessuna API di broker. Questa variante è limitata a EUR/USD. La dashboard sostituisce le schermate di rischio, gli altri simboli e il grafico della 6.1. Non inserire mai chiavi nel repository. Usare un ambiente privato con accesso autenticato. Chi può accedere alla dashboard con chiave configurata sul server vede gli stessi risultati e può comandare il processo integrato.
 
 ## Avvio
 
@@ -16,3 +16,5 @@ Gradient boosting e soglia 0,60 invariati. La finestra richiede 61 minuti consec
 Lo storico REST usa candele consolidate, il live soltanto tick ricevuti. Le due serie possono differire. Il laboratorio ripete la selezione 6.1 e valuta anche il modello prefissato su quattro blocchi successivi con addestramento crescente e rimozione delle etichette a cavallo. Le finestre di verifica sono disgiunte, i training si sovrappongono. I blocchi non sono nuovi dati prospettici. Confronti sulle stesse righe valutabili, anche da apertura ad apertura come sensibilità all'ingresso. I riferimenti che si astengono cambiano il denominatore. Le variabili su 5, 15, 30 e 60 minuti includono la volatilità. Nessuna nuova ottimizzazione. Notizie escluse senza archivio con orario di prima disponibilità e revisioni.
 
 Prima prova proposta di 30 giornate di mercato senza modifiche, poi replica su altre 30. Controllare anche minuti spenti, copertura, ritardi e casi non verificabili. Il registro non inventa WAIT durante le interruzioni. Intervalli per giornata descrittivi, senza correzione per confronti multipli o dipendenza tra giorni. Riesaminare il vantaggio rispetto ai riferimenti fissi e agli indicatori sugli stessi istanti e la sensibilità contando i mancanti come errori. Nessun risultato storico autorizza uso reale.
+
+6.5 · Su Linux, una sola raccolta per chiave nella stessa directory dati, con blocco rilasciato alla chiusura. Non copre altri server o versioni precedenti. Dopo almeno 10 s e due prezzi il prossimo tentativo avviene dopo 2 s. Per connessioni improduttive attesa crescente fino a 30 s. Per rifiuti riconosciuti pausa di 60 s. Una nuova connessione richiede un primo prezzo prima di emettere segnali. Il registro RX64 continua con lo stesso modello e le stesse regole. Durata, prezzi e pong riguardano la singola connessione. Un pong non dimostra la freschezza dei prezzi.
