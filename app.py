@@ -1,4 +1,8 @@
 import os
+import json
+import time
+import threading
+import websocket
 from datetime import datetime, timezone
 import pandas as pd
 import altair as alt
@@ -7,7 +11,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Trading AI 1M", page_icon="📈", layout="wide")
-st.title("📈 Trading AI 1M · 2.1")
+st.title("📈 Trading AI 1M · 3.0")
 st.caption("Dashboard mobile EUR/USD · timeframe 1 minuto · solo segnali informativi e simulazione.")
 
 with st.sidebar:
@@ -24,9 +28,9 @@ with st.sidebar:
     st.caption("Nessun ordine viene inviato. Il saldo è soltanto virtuale.")
 
 # Refresh the dashboard every 60 seconds while the page is open.
-st_autorefresh(interval=60_000, key="market_refresh")
+st_autorefresh(interval=5_000, key="market_refresh")
 
-@st.cache_data(ttl=50, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_data(key, pair):
     if not key:
         return None, "Inserisci una chiave API Twelve Data nel pannello Impostazioni."
@@ -47,7 +51,7 @@ def get_data(key, pair):
         df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
         return df.sort_values("datetime").reset_index(drop=True), None
     except Exception as e:
-        return None, str(e)
+        return None, "Errore richiesta dati"
 
 def indicators(df):
     d = df.copy()
@@ -88,21 +92,79 @@ def make_signal(row):
         return "SELL", min(90, 50 + abs(score)*13), " · ".join(reasons)
     return "WAIT", 0, " · ".join(reasons)
 
-st.caption("Ultimo aggiornamento: " + datetime.now(timezone.utc).strftime("%H:%M:%S UTC"))
-df, err = get_data(api_key, symbol)
-if err:
-    st.info(err)
-    st.markdown("Per ottenere i dati crea una chiave su [Twelve Data](https://twelvedata.com/) e inseriscila nel pannello Impostazioni.")
-    st.stop()
+# One connection per active session; closes after inactivity.
+class Feed:
+    def __init__(self, key, pair):
+        self.lock = threading.Lock()
+        self.ticks = {}
+        self.status = "Connessione in corso"
+        self.last = None
+        self.active = time.monotonic()
+        self.stop = False
+        self.ws = websocket.WebSocketApp("wss://ws.twelvedata.com/v1/quotes/price?apikey=" + key,
+            on_open=lambda ws: ws.send(json.dumps({"action":"subscribe","params":{"symbols":pair}})),
+            on_message=self.message, on_error=lambda ws,e: self.set_status("Errore di connessione"),
+            on_close=lambda *args: self.set_status("Connessione chiusa"))
+        threading.Thread(target=lambda: self.ws.run_forever(ping_interval=20,ping_timeout=10),daemon=True).start()
+        threading.Thread(target=self.watch,daemon=True).start()
+    def set_status(self,s):
+        with self.lock: self.status=s
+    def watch(self):
+        while not self.stop and time.monotonic()-self.active < 90:
+            time.sleep(5)
+        self.ws.close()
+    def message(self,ws,msg):
+        try:
+            x=json.loads(msg)
+            if x.get("event")=="price":
+                t=pd.Timestamp(float(x["timestamp"]),unit="s",tz="UTC")
+                price=float(x["price"]); minute=t.floor("min")
+                with self.lock:
+                    if self.last is not None and t < self.last[0]: return
+                    self.last=(t,price); self.status="Prezzi ricevuti"
+                    a=self.ticks.setdefault(minute,[price,price,price,price])
+                    a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
+                    if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
+            elif x.get("event")=="subscribe-status":
+                self.set_status("Sottoscrizione: "+str(x.get("status","ricevuta")))
+        except Exception: self.set_status("Messaggio non interpretabile")
 
+if not api_key: st.info("Inserisci la chiave API nelle impostazioni."); st.stop()
+if st.session_state.get("feed_id") != (api_key,symbol) or "feed" not in st.session_state:
+    if "feed" in st.session_state: st.session_state.feed.stop=True; st.session_state.feed.ws.close()
+    st.session_state.feed=Feed(api_key,symbol); st.session_state.feed_id=(api_key,symbol)
+feed=st.session_state.feed
+feed.active=time.monotonic()
+with feed.lock:
+    last=feed.last; status=feed.status; ticks={k:v.copy() for k,v in feed.ticks.items()}
+st.write("WebSocket: "+status)
+now=pd.Timestamp.now(tz="UTC")
+if last:
+    age=(now-last[0]).total_seconds()
+    st.metric("Ultimo prezzo WebSocket",f"{last[1]:.5f}")
+    st.metric("Età ultimo prezzo",f"{age:.1f} s")
+else: st.info("In attesa del primo prezzo WebSocket. Se non arriva, verifica accesso trial e mercato.")
+if st.button("Riconnetti WebSocket"):
+    feed.stop=True; feed.ws.close(); del st.session_state.feed; st.rerun()
+df,err=get_data(api_key,symbol)
+if err: st.error("Dati storici non disponibili"); st.stop()
+if ticks:
+    live=pd.DataFrame([[k,*v] for k,v in ticks.items()],columns=["datetime","open","high","low","close"])
+    # Exclude first partial minute and current unfinished minute.
+    live=live[(live.datetime>min(ticks)) & (live.datetime<now.floor("min"))]
+    df=pd.concat([df,live]).drop_duplicates("datetime",keep="last").sort_values("datetime")
+df=df[df.datetime<now.floor("min")]
+st.caption("Aggiornamento: "+now.strftime("%H:%M:%S UTC"))
 d = indicators(df).dropna()
 if len(d) < 40:
     st.error("Dati insufficienti per calcolare gli indicatori.")
     st.stop()
 
 # Analizza la penultima candela, per evitare quella ancora in formazione.
-row = d.iloc[-2]
+row = d.iloc[-1]
 signal, score, why = make_signal(row)
+if not last or not (0 <= (now-last[0]).total_seconds() <= 15) or row.datetime != now.floor("min")-pd.Timedelta(minutes=1) or row.datetime not in ticks or row.datetime == min(ticks):
+    signal, score, why = "WAIT", 0, "In attesa di una candela WebSocket completa e recente."
 price, atr = float(row.close), float(row.atr)
 risk_amount = capital * risk_pct / 100
 
