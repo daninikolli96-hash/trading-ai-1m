@@ -34,8 +34,17 @@ def archive(db):
                     writer=csv.writer(f)
                     writer.writerow([col[0] for col in cursor.description])
                     writer.writerows(cursor)
+            if 'ritardo30.csv' in queries:
+                from audit68 import HEAD, rows
+                with z.open('verifica68.csv','w') as stream, TextIOWrapper(stream,encoding='utf-8',newline='') as f:
+                    writer=csv.DictWriter(f,fieldnames=HEAD)
+                    writer.writeheader()
+                    writer.writerows(rows(db))
             z.writestr('LEGGIMI.txt',
-                'EUR/USD 6.7. ritardo30.csv sposta ingresso e uscita di 30 secondi. Sola simulazione. Tutti gli orari sono secondi Unix UTC. '
+                'EUR/USD 6.8. verifica68.csv confronta quattro metodi GB. Originale conserva il registro. '
+                'Recupero usa solo uscite valide già ricevute negli ultimi 3 s. Primo prezzo è una prova separata '
+                'che attende fino a 8 s per il primo prezzo coerente in ingresso e dopo la durata prevista. '
+                'seconds_actual misura i secondi tra le ricezioni, extra_seconds lo scarto dalla scadenza.  ritardo30.csv sposta ingresso e uscita di 30 secondi. Sola simulazione. Tutti gli orari sono secondi Unix UTC. '
                 'Gli esiti seguono la ricezione sul server. Controllare outcome ed exclusion anche '
                 'quando esiste un prezzo di uscita. I CSV non misurano il rendimento. '
                 'Il registro 135 contiene una riga per minuto, strategia e scadenza. '

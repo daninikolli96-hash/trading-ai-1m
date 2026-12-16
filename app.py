@@ -1,4 +1,6 @@
 import os
+import sqlite3
+from contextlib import closing
 from io import BytesIO
 import hashlib
 import threading
@@ -13,10 +15,11 @@ from ledger66 import NAMES
 from review66 import archive, breakdown, audit_old
 from stats66 import summary, gate66
 import clock661 as clocks
+from panel68 import live68, offline68
 
-st.set_page_config(page_title='EUR/USD · 1, 3 e 5 min',layout='centered')
-st.title('EUR/USD · 1, 3 e 5 min')
-st.caption('6.7 · Solo simulazione · Nessun ordine')
+st.set_page_config(page_title='Nikolli FX 6.8 · EUR/USD',layout='centered')
+st.title('Nikolli FX 6.8')
+st.caption('EUR/USD · 1, 3 e 5 min · Solo simulazione · Nessun ordine')
 st.caption("Stesso ingresso e tre scadenze. Il tempo si misura alla ricezione sul server. Latenza di mercato sconosciuta.")
 external=os.getenv('FX_EXTERNAL')=='1'
 
@@ -44,7 +47,7 @@ class Service:
 
 
 @st.cache_resource
-def service66(path):
+def service68(path):
     return Service()
 
 
@@ -71,7 +74,8 @@ def show_clocks(pairs):
 
 path=DB
 if not external:
-    with st.expander('Verifica offline dei registri'):
+    offline68()
+    with st.expander('Registri storici 6.5 e 6.6'):
         source=st.file_uploader('Registro a 60 s · simulazione.csv della 6.5 o 6.6',type=['csv'])
         extra=st.file_uploader('Facoltativo · quotazioni.csv o tick.csv della stessa prova',type=['csv'])
         if source is not None:
@@ -92,10 +96,10 @@ if not external:
     key=os.getenv('TWELVE_DATA_API_KEY') or st.text_input('Chiave Twelve Data',type='password')
     key=key.strip()
     if not key:
-        st.info('Nessuna connessione avviata. Puoi controllare un CSV senza chiave.')
+        st.info('Per una nuova raccolta ferma eventuali altre simulazioni sulla stessa chiave. Per controllare uno ZIP apri la verifica qui sopra.')
         st.stop()
-    path='data/rx67-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
-    svc=service66(path)
+    path='data/rx68-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
+    svc=service68(path)
     running=bool(svc.thread and svc.thread.is_alive())
     if running:
         if st.button('Ferma simulazione'):
@@ -151,9 +155,14 @@ def dashboard():
             st.caption('Finestra del modello completa. Il rientro richiede 67 barre. Servono anche prezzi recenti e il superamento della soglia.')
         st.caption(f'Prossimo controllo tra circa {60-int(now)%60} s')
     if not logs.empty:
-        recent_logs=logs[logs['at']>=now-300]
-        count=int(recent_logs.cause.str.startswith('Chiusura ').sum())
-        if count:
+        with closing(sqlite3.connect(path)) as read:
+            closures=read.execute("SELECT cause FROM diagnostics WHERE at>=? AND cause LIKE 'Chiusura %'",(now-300,)).fetchall()
+        count=len(closures)
+        durations=[x[0].split(' · ')[1].split(' ')[0] for x in closures if ' · ' in x[0]]
+        repeats=sum(30<=float(v)<=32 for v in durations)
+        if repeats>=3:
+            st.warning(f'Si ripetono chiusure dopo circa 31 secondi ({repeats} negli ultimi 5 minuti). Verifica che ci sia una sola raccolta sulla chiave. Causa da confermare.')
+        elif count:
             st.warning(f'{count} chiusure registrate negli ultimi 5 minuti. Riconnessione automatica attiva durante la simulazione.')
         with st.expander('Connessioni e recuperi'):
             logs['at']=pd.to_datetime(logs['at'],unit='s',utc=True)
@@ -174,7 +183,7 @@ def dashboard():
             st.download_button('Diagnostica CSV',q.to_csv(index=False),'tick.csv')
 
     if len(d):
-        st.caption("Le statistiche qui sotto si aggiornano con il pulsante. Le quotazioni e il segnale si aggiornano automaticamente.")
+        st.caption('Il registro viene salvato sul server. Scarica lo ZIP prima di cambiare versione o server.')
 
 
 def report():
@@ -257,8 +266,7 @@ def report():
                     st.warning('Dati da controllare. Confronto sospeso.')
         with st.expander('Registro e download'):
             st.write('Il pacchetto completo include tutte le quotazioni conservate su disco, anche quelle scartate dal filtro degli orari.')
-            if st.button('Prepara archivio completo'):
-                st.download_button('Scarica archivio completo',archive(db),'EURUSD-67.zip',mime='application/zip')
+            st.caption('Usa il pulsante Prepara archivio completo nella schermata principale.')
             if st.button('Prepara analisi per ora e volatilità'):
                 hour,vol=breakdown(rows)
                 st.caption('Controllo descrittivo. Volatilità degli ultimi 30 minuti in unità di 0,0001 sui rendimenti logaritmici.')
@@ -274,7 +282,20 @@ def report():
 
 
 dashboard()
-report()
+live68(path)
+saved=st.session_state.get('export68')
+if st.button('Prepara archivio completo',type='primary'):
+    db=database(path)
+    try:
+        saved=(path,archive(db))
+        st.session_state['export68']=saved
+    finally:
+        db.close()
+if saved and saved[0]==path:
+    st.download_button('Scarica archivio completo',saved[1],'EURUSD-68.zip',mime='application/zip')
+    st.caption('Per includere dati successivi premi di nuovo Prepara archivio completo.')
+if st.toggle('Statistiche avanzate e confronto delle altre strategie'):
+    report()
 with st.expander('Laboratorio storico'):
     st.caption('Lo storico di addestramento serve per diagnosi. Solo i dati successivi al congelamento del modello costituiscono la prova futura.')
     file=Path(path+'.csv')

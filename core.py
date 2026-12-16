@@ -52,6 +52,19 @@ def retry_delay(previous, duration, prices, restricted=False):
     return min(30, max(2, previous*2))
 
 
+def reconnect_wait(previous, duration, prices, restricted, streak):
+    # Shorten the gap only following an active stream. Never accelerate rejected sessions.
+    if restricted:
+        return min(900, 60 * (2 ** min(4,max(0,streak-1))))
+    if duration >= 10 and prices >= 2:
+        return 1
+    return retry_delay(previous, duration, prices)
+
+
+def stale_after(prices):
+    return 30 if prices else 20
+
+
 class Feed:
     def __init__(self, key, pair):
         self.lock = threading.Lock()
@@ -72,6 +85,8 @@ class Feed:
         self.connections = 0
         self.last_heartbeat = 0.0
         self.online = False
+        self.last_seen = self.active
+        self.ack = None
         self.total_events = 0
         self.last_receipt = None
         threading.Thread(target=self.run, daemon=True).start()
@@ -86,6 +101,7 @@ class Feed:
             self.connections += 1
             self.opened = time.monotonic()
             self.last_seen = self.opened
+            self.ack = None
             self.prices=0
             self.pongs=0
             self.online = True
@@ -111,6 +127,9 @@ class Feed:
             self.restricted=True
         duration=time.monotonic()-self.opened if self.opened is not None else 0
         detail=str(code) if isinstance(code,int) else "senza codice"
+        if self.opened is not None:
+            age=time.monotonic()-self.last_seen
+            self.diagnostic(f"Fine flusso · {age:.1f} s da ultimo prezzo o apertura · {duration:.1f} s attivi")
         self.diagnostic(f"Chiusura {detail} · {duration:.1f} s · {self.prices} prezzi · {self.pongs} pong")
         with self.lock:
             self.online=False
@@ -122,6 +141,7 @@ class Feed:
     def run(self):
         import websocket
         backoff=1
+        streak=0
         while not self.stop:
             self.opened=None
             self.prices=self.pongs=0
@@ -131,13 +151,16 @@ class Feed:
                 on_error=self.on_error, on_close=self.on_close,on_pong=self.on_pong)
             self.ws=ws
             try:
-                ws.run_forever(ping_interval=12,ping_timeout=8)
+                ws.run_forever(ping_interval=12,ping_timeout=8,reconnect=0)
             except Exception as error:
                 self.on_error(ws,error)
             with self.lock: self.online=False
             if self.stop: break
             duration=time.monotonic()-self.opened if self.opened is not None else 0
-            backoff=retry_delay(backoff,duration,self.prices,self.restricted)
+            streak=streak+1 if self.restricted else 0
+            backoff=reconnect_wait(backoff,duration,self.prices,self.restricted,streak)
+            if self.restricted:
+                self.set_status("Accesso o sottoscrizione rifiutati · pausa automatica")
             self.diagnostic(f"Nuovo tentativo tra {backoff} s")
             if self.done.wait(backoff):
                 break
@@ -147,11 +170,10 @@ class Feed:
         self.done.set()
         if self.ws is not None: self.ws.close()
     def watch(self):
-        while not self.stop:
-            time.sleep(1)
+        while not self.done.wait(.25):
             ws=self.ws
-            if self.online and ws is not None and time.monotonic()-self.last_seen>120:
-                self.diagnostic("Nessuna quotazione da 120 s")
+            if self.online and ws is not None and time.monotonic()-self.last_seen>stale_after(self.prices):
+                self.diagnostic(f"Riavvio locale · nessun prezzo da {stale_after(self.prices)} s")
                 ws.close()
                 continue
             if self.online and ws is not None and time.monotonic()-self.last_heartbeat>=10:
@@ -162,8 +184,9 @@ class Feed:
                 except Exception:
                     self.diagnostic("Invio heartbeat fallito")
                     ws.close()
-        self.close()
     def message(self,ws,msg):
+        if self.stop or (self.ws is not None and ws is not self.ws):
+            return
         try:
             x=json.loads(msg)
             if x.get("event")=="price":
@@ -189,13 +212,20 @@ class Feed:
                     a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
                     if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
             elif x.get("event") in ("heartbeat","heartbeat-status"):
-                self.diagnostic("Evento heartbeat ricevuto")
+                self.ack=time.monotonic()
+                self.diagnostic(f"Evento heartbeat ricevuto · {max(0,self.ack-self.last_heartbeat):.2f} s da invio")
             elif x.get("event")=="subscribe-status":
                 state=x.get("status")
                 if state=="error":
                     self.restricted=True
+                    self.diagnostic("Sottoscrizione rifiutata")
+                    if ws is not None:
+                        ws.close()
+                    return
                 if state!="ok":
                     self.diagnostic("Sottoscrizione non confermata")
+                if state=="ok":
+                    self.diagnostic("Sottoscrizione confermata")
                 self.set_status("Sottoscrizione confermata" if state=="ok" else "Controllare sottoscrizione")
         except Exception: self.set_status("Messaggio non interpretabile")
 

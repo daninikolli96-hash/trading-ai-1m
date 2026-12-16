@@ -60,7 +60,7 @@ def audit(file):
     with zipfile.ZipFile(file) as z:
         check(len(z.namelist())==len(set(z.namelist())))
         q,r,m,o=[read(z,k) for k in ('quotazioni','registro_135','modelli','osservazioni')]
-    check(len(m)==1 and m[0]['version'] in ('6.6.1','6.7'))
+    check(len(m)==1 and m[0]['version'] in ('6.6.1','6.7','6.8'))
     tape=Tape(q)
     slots={int(x['slot']):float(x['issued']) for x in o}
     check(len(slots)==len(o) and len(r)==len(slots)*18)

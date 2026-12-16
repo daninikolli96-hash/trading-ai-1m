@@ -12,7 +12,7 @@ from research import validate
 from ledger66 import AGE, valid_stamp, recent, install, issue, settle_all
 from models66 import NAMES, strategies, attach_forest
 
-DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx67'
+DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx68'
 minute=pd.Timedelta('1min')
 
 
@@ -32,6 +32,7 @@ def database(path):
       score REAL, traditional TEXT, entry REAL, entry_ts REAL, entry_rx REAL,
       due REAL, outcome TEXT, exit REAL, exit_ts REAL, exit_rx REAL);
     CREATE TABLE IF NOT EXISTS diagnostics(at REAL, cause TEXT);
+    CREATE INDEX IF NOT EXISTS log_at ON diagnostics(at);
     CREATE TABLE IF NOT EXISTS progress(slot INTEGER PRIMARY KEY, live INTEGER, history INTEGER, missing INTEGER);
     CREATE TABLE IF NOT EXISTS health(id INTEGER PRIMARY KEY, updated REAL,status TEXT,connections INTEGER);
     """)
@@ -137,12 +138,21 @@ def record(db,slot,exp,score,trad,note,last,now):
             note='Soglia non raggiunta'
     quote=(last[1],last[0].timestamp(),last[2].timestamp()) if signal!='WAIT' else (None,)*3
     db.execute("""INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)""",
-        (int(slot.timestamp()),'RX67-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
+        (int(slot.timestamp()),'RX68-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
          'Attesa' if signal!='WAIT' else 'WAIT'))
 
 
 def training(path,key):
     file=Path(str(path)+'.csv')
+    if not file.exists():
+        # Reuse the original candles when upgrading on the same volume and key.
+        old=file.with_name(file.name.replace('rx68-','rx67-',1).replace('.rx68.csv','.rx67.csv'))
+        if old!=file and old.is_file():
+            seed=validate(pd.read_csv(old,float_precision='round_trip'))
+            frozen_gradient(seed,utc())
+            temp=file.with_suffix('.tmp')
+            temp.write_bytes(old.read_bytes())
+            temp.replace(file)
     if not file.exists():
         import requests
         response=requests.get('https://api.twelvedata.com/time_series',params=dict(
@@ -160,17 +170,28 @@ def training(path,key):
 
 
 def run(path,key,stop=None):
-    # Linux advisory lock, shared by processes on this host using the same volume.
-    import fcntl
+    # One local reader per key and data directory on Linux, macOS or Windows.
     import hashlib
     folder=Path(path).parent
     folder.mkdir(parents=True,exist_ok=True)
     name=hashlib.sha256(key.strip().encode()).hexdigest()
-    with (folder/(name+'.lock')).open('a') as lease:
+    with (folder/(name+'.lock')).open('a+b') as lease:
         try:
-            fcntl.flock(lease,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
+            if os.name=='nt':
+                import msvcrt
+                if not lease.tell():
+                    lease.write(b'0')
+                    lease.flush()
+                lease.seek(0)
+                msvcrt.locking(lease.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(lease,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as err:
+            import errno
+            if err.errno in (errno.EACCES,errno.EAGAIN):
+                return False
+            raise
         collect(path,key.strip(),stop)
         return True
 
@@ -189,10 +210,12 @@ def collect(path,key,stop=None):
     pool=ThreadPoolExecutor(max_workers=1)
     try:
         exp=training(path,key)
-        model='RX67-'+exp['id']
+        model='RX68-'+exp['id']
         with db:
             db.execute("INSERT OR IGNORE INTO seeds66 VALUES(?,?,?,?)",
-                       (model,exp.get('cutoff',exp['created']).timestamp(),exp.get('n'),'6.7'))
+                       (model,exp.get('cutoff',exp['created']).timestamp(),exp.get('n'),'6.8'))
+        with db:
+            db.execute("INSERT INTO diagnostics VALUES(?,?)",(time.time(),"Avvio simulazione 6.8"))
         history={}
         seed=validate(pd.read_csv(str(path)+'.csv',float_precision='round_trip'))
         merge_history(history,seed,exp['created'])
@@ -261,6 +284,17 @@ def collect(path,key,stop=None):
         pool.shutdown(wait=False)
         if feed:
             feed.close()
+            with feed.lock:
+                tail=list(feed.events)
+                logs=list(feed.log)
+                now=utc().timestamp()
+            with db:
+                db.executemany("INSERT INTO diagnostics VALUES(?,?)",logs)
+                db.executemany("INSERT INTO ticks(ts,price,received) VALUES(?,?,?)",
+                               [(t.timestamp(),p,r.timestamp()) for t,p,r in tail])
+                settle(db,now)
+                db.execute("INSERT INTO diagnostics VALUES(?,?)",(now,"Fine simulazione 6.8"))
+                db.execute("DELETE FROM health")
         db.close()
 
 
