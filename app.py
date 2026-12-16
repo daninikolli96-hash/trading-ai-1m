@@ -17,8 +17,15 @@ from stats66 import summary, gate66
 import clock661 as clocks
 from panel68 import live68, offline68
 
-st.set_page_config(page_title='Nikolli FX 6.8 · EUR/USD',layout='centered')
-st.title('Nikolli FX 6.8')
+st.set_page_config(page_title='Nikolli FX 6.9 · Demo',layout='centered')
+st.title('Nikolli FX 6.9')
+st.caption('Test in tempo reale · 1 minuto · Solo simulazione · Nessun ordine')
+if not os.getenv('FX_EXTERNAL')=='1':
+    from panel69 import dashboard69
+    dashboard69()
+    if not st.toggle('Apri anche il vecchio pannello EUR/USD 6.8'):
+        st.stop()
+st.subheader('Registro separato 6.8')
 st.caption('EUR/USD · 1, 3 e 5 min · Solo simulazione · Nessun ordine')
 st.caption("Stesso ingresso e tre scadenze. Il tempo si misura alla ricezione sul server. Latenza di mercato sconosciuta.")
 external=os.getenv('FX_EXTERNAL')=='1'
