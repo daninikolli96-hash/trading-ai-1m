@@ -117,6 +117,7 @@ class Feed:
             self.status="Connessione chiusa"
     def on_pong(self,ws,data):
         self.pongs+=1
+        if self.pongs==1: self.diagnostic("Primo pong WebSocket")
 
     def run(self):
         import websocket
@@ -157,6 +158,7 @@ class Feed:
                 try:
                     ws.send(json.dumps({"action":"heartbeat"}))
                     self.last_heartbeat=time.monotonic()
+                    self.diagnostic("Heartbeat inviato")
                 except Exception:
                     self.diagnostic("Invio heartbeat fallito")
                     ws.close()
@@ -186,6 +188,8 @@ class Feed:
                     a=self.ticks.setdefault(minute,[price,price,price,price])
                     a[1]=max(a[1],price); a[2]=min(a[2],price); a[3]=price
                     if len(self.ticks)>200: self.ticks.pop(min(self.ticks))
+            elif x.get("event") in ("heartbeat","heartbeat-status"):
+                self.diagnostic("Evento heartbeat ricevuto")
             elif x.get("event")=="subscribe-status":
                 state=x.get("status")
                 if state=="error":

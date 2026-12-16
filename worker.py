@@ -6,12 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 import pandas as pd
+from shadow67 import install_shadow, advance
 from core import Feed, frozen_gradient, ml_features
 from research import validate
 from ledger66 import AGE, valid_stamp, recent, install, issue, settle_all
 from models66 import NAMES, strategies, attach_forest
 
-DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx66'
+DB=os.getenv('FX_DB','data/eurusd.sqlite')+'.rx67'
 minute=pd.Timedelta('1min')
 
 
@@ -35,11 +36,13 @@ def database(path):
     CREATE TABLE IF NOT EXISTS health(id INTEGER PRIMARY KEY, updated REAL,status TEXT,connections INTEGER);
     """)
     install(db)
+    install_shadow(db)
     return db
 
 
 def settle(db,now):
     settle_all(db, now)
+    advance(db,now)
     for slot,signal,entry,due in db.execute(
             "SELECT slot,signal,entry,due FROM decisions WHERE outcome='Attesa' AND due<=?",(now,)).fetchall():
         q=db.execute("""SELECT price,ts,received FROM ticks WHERE received BETWEEN ? AND ?
@@ -134,7 +137,7 @@ def record(db,slot,exp,score,trad,note,last,now):
             note='Soglia non raggiunta'
     quote=(last[1],last[0].timestamp(),last[2].timestamp()) if signal!='WAIT' else (None,)*3
     db.execute("""INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)""",
-        (int(slot.timestamp()),'RX66-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
+        (int(slot.timestamp()),'RX67-'+exp['id'],now,signal,note,score,trad,*quote,now+60,
          'Attesa' if signal!='WAIT' else 'WAIT'))
 
 
@@ -186,10 +189,10 @@ def collect(path,key,stop=None):
     pool=ThreadPoolExecutor(max_workers=1)
     try:
         exp=training(path,key)
-        model='RX66-'+exp['id']
+        model='RX67-'+exp['id']
         with db:
             db.execute("INSERT OR IGNORE INTO seeds66 VALUES(?,?,?,?)",
-                       (model,exp.get('cutoff',exp['created']).timestamp(),exp.get('n'),'6.6.1'))
+                       (model,exp.get('cutoff',exp['created']).timestamp(),exp.get('n'),'6.7'))
         history={}
         seed=validate(pd.read_csv(str(path)+'.csv',float_precision='round_trip'))
         merge_history(history,seed,exp['created'])

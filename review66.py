@@ -23,6 +23,8 @@ def archive(db):
         'modelli.csv':'SELECT * FROM seeds66',
         'eventi.csv':'SELECT * FROM diagnostics ORDER BY at',
     }
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='shadow67'").fetchone():
+        queries['ritardo30.csv']='SELECT * FROM shadow67 ORDER BY slot,strategy,minutes'
     db.execute('SAVEPOINT snapshot66')
     try:
         with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
@@ -33,7 +35,7 @@ def archive(db):
                     writer.writerow([col[0] for col in cursor.description])
                     writer.writerows(cursor)
             z.writestr('LEGGIMI.txt',
-                'EUR/USD 6.6.1. Sola simulazione. Tutti gli orari sono secondi Unix UTC. '
+                'EUR/USD 6.7. ritardo30.csv sposta ingresso e uscita di 30 secondi. Sola simulazione. Tutti gli orari sono secondi Unix UTC. '
                 'Gli esiti seguono la ricezione sul server. Controllare outcome ed exclusion anche '
                 'quando esiste un prezzo di uscita. I CSV non misurano il rendimento. '
                 'Il registro 135 contiene una riga per minuto, strategia e scadenza. '

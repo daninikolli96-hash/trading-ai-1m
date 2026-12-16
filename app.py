@@ -16,7 +16,7 @@ import clock661 as clocks
 
 st.set_page_config(page_title='EUR/USD · 1, 3 e 5 min',layout='centered')
 st.title('EUR/USD · 1, 3 e 5 min')
-st.caption('6.6.1 · Solo simulazione · Nessun ordine')
+st.caption('6.7 · Solo simulazione · Nessun ordine')
 st.caption("Stesso ingresso e tre scadenze. Il tempo si misura alla ricezione sul server. Latenza di mercato sconosciuta.")
 external=os.getenv('FX_EXTERNAL')=='1'
 
@@ -94,7 +94,7 @@ if not external:
     if not key:
         st.info('Nessuna connessione avviata. Puoi controllare un CSV senza chiave.')
         st.stop()
-    path='data/rx66-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
+    path='data/rx67-'+hashlib.sha256(key.encode()).hexdigest()+'.sqlite'
     svc=service66(path)
     running=bool(svc.thread and svc.thread.is_alive())
     if running:
@@ -185,7 +185,27 @@ def report():
             st.info('In attesa della prima decisione.')
             return
         model=model[0]
-        st.subheader('Verifica delle previsioni')
+        from shadow67 import comparison
+        st.subheader("Stesso segnale, 30 secondi dopo")
+        st.caption("Primi 200 segnali per strategia. Un solo flusso. Il ritardo sposta anche la scadenza.")
+        for strategy in ('gb','ema'):
+            n,covers,details=comparison(db,model,strategy)
+            with st.expander(NAMES[strategy]+" · "+str(n)+"/200",expanded=strategy=='gb'):
+                st.write(f"Tutte le scadenze verificabili, pari inclusi · subito {covers[0]}/{n} · dopo 30 s {covers[1]}/{n}")
+                if strategy=='gb':
+                    for label,c in zip(['Subito','Dopo 30 s'],covers):
+                        if c+200-n<160:
+                            st.warning(label+" · soglia tecnica di 160/200 irraggiungibile")
+                        elif n==200:
+                            st.write(label+" · soglia tecnica raggiunta")
+                st.caption("Corrette sui soli casi valutabili a entrambi gli orari, esclusi i pari.")
+                for h,total,a,b,s0,s1 in details:
+                    if total:
+                        st.write(f"**{h} min** · subito {a}/{total} · dopo 30 s {b}/{total}")
+                        st.caption(f"Sempre SELL {s0} e {s1} · sempre BUY {total-s0} e {total-s1} su {total}")
+                    else:
+                        st.caption(f"{h} min · nessun confronto disponibile")
+        st.subheader('Verifica delle previsioni originali')
         st.caption('Ogni riga confronta le tre durate sugli stessi segnali con tre esiti diversi dal pareggio. Le righe di strategie diverse possono usare minuti diversi.')
         st.button('Aggiorna statistiche')
         # This block runs only on full rerun, not on the three-second price update.
@@ -238,7 +258,7 @@ def report():
         with st.expander('Registro e download'):
             st.write('Il pacchetto completo include tutte le quotazioni conservate su disco, anche quelle scartate dal filtro degli orari.')
             if st.button('Prepara archivio completo'):
-                st.download_button('Scarica archivio completo',archive(db),'EURUSD-66.zip',mime='application/zip')
+                st.download_button('Scarica archivio completo',archive(db),'EURUSD-67.zip',mime='application/zip')
             if st.button('Prepara analisi per ora e volatilità'):
                 hour,vol=breakdown(rows)
                 st.caption('Controllo descrittivo. Volatilità degli ultimi 30 minuti in unità di 0,0001 sui rendimenti logaritmici.')
