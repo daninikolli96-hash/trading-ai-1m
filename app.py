@@ -17,12 +17,21 @@ from stats66 import summary, gate66
 import clock661 as clocks
 from panel68 import live68, offline68
 
-st.set_page_config(page_title='Nikolli FX 7.0 · Demo',layout='centered')
-st.title('Nikolli FX 7.0')
-st.caption('FXCM · 1, 3 e 5 minuti · Solo simulazione · Nessun ordine')
+st.set_page_config(page_title='Nikolli FX 8.0 · Demo',layout='centered')
+st.title('Nikolli FX 8.0')
+st.caption('FXCM · Zone e obiettivi · Solo simulazione · Nessun ordine')
 if not os.getenv('FX_EXTERNAL')=='1':
     from panel69 import dashboard69
     from panel70 import dashboard70
+    from panel80 import dashboard80
+    from panel69 import start
+    from demo69 import connect as db69, setup as setup69, total as total69
+    with closing(db69()) as shared69:
+        setup69(shared69)
+        if total69(shared69)<1000:start()
+    dashboard80()
+    st.divider()
+    st.subheader('Confronto separato · 7.0')
     dashboard70()
     st.divider()
     st.subheader('Confronto separato · 6.9')
