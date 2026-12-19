@@ -21,6 +21,8 @@ st.set_page_config(page_title='Nikolli FX 8.0 · Demo',layout='centered')
 st.title('Nikolli FX 8.0')
 st.caption('FXCM · Zone e obiettivi · Solo simulazione · Nessun ordine')
 if not os.getenv('FX_EXTERNAL')=='1':
+    from fxsync import protect
+    protect()
     from panel69 import dashboard69
     from panel70 import dashboard70
     from panel80 import dashboard80
