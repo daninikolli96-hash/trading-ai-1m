@@ -2,19 +2,20 @@
 from contextlib import closing
 from pathlib import Path
 import json,gzip,sqlite3,time,hashlib
-import demo69,lab70,zones80
+import demo69,lab70,zones80,rientro90
 
-TABLES=('decisions','scan70','trials70','lock70','zones80')
+TABLES=('decisions','scan70','trials70','lock70','zones80','test90')
 def schema(d):
     demo69.setup(d)
     lab70.init(d)
     zones80.install(d)
+    rientro90.install(d)
     d.execute('create table if not exists sync81(id integer primary key,revision text)')
 def snapshot(d):
     with d:
         d.execute('begin')
         data={tab:d.execute('select * from '+tab+' order by rowid').fetchall() for tab in TABLES}
-    raw=json.dumps(dict(version=1,tables=data),allow_nan=False,separators=(',',':')).encode()
+    raw=json.dumps(dict(version=2,tables=data),allow_nan=False,separators=(',',':')).encode()
     return gzip.compress(raw,compresslevel=5,mtime=0)
 
 def decode(payload):
@@ -23,7 +24,10 @@ def decode(payload):
         raw=z.read(128_000_001)
     if len(raw)>128_000_000:raise ValueError('limit')
     obj=json.loads(raw)
-    if obj['version']!=1 or set(obj['tables'])!=set(TABLES):raise ValueError('format')
+    if obj['version']==1 and set(obj['tables'])==set(TABLES[:-1]):
+        obj['tables']['test90']=[]
+        return obj['tables']
+    if obj['version']!=2 or set(obj['tables'])!=set(TABLES):raise ValueError('format')
     return obj['tables']
 
 def restore(d,payload,revision):

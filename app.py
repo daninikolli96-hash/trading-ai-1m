@@ -17,9 +17,9 @@ from stats66 import summary, gate66
 import clock661 as clocks
 from panel68 import live68, offline68
 
-st.set_page_config(page_title='Nikolli FX 8.0 · Demo',layout='centered')
-st.title('Nikolli FX 8.0')
-st.caption('FXCM · Zone e obiettivi · Solo simulazione · Nessun ordine')
+st.set_page_config(page_title='Nikolli FX 9.0 · Demo',layout='centered')
+st.title('Nikolli FX 9.0')
+st.caption('FXCM · Test in tempo reale · Solo simulazione · Nessun ordine')
 if not os.getenv('FX_EXTERNAL')=='1':
     from fxsync import protect
     protect()
@@ -31,6 +31,10 @@ if not os.getenv('FX_EXTERNAL')=='1':
     with closing(db69()) as shared69:
         setup69(shared69)
         if total69(shared69)<1000:start()
+    from panel90 import dashboard90
+    dashboard90()
+    st.divider()
+    st.subheader('Zone e obiettivi · 8.0')
     dashboard80()
     st.divider()
     st.subheader('Confronto separato · 7.0')

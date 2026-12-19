@@ -41,7 +41,7 @@ def sync(d,remote):
         if sha!=row[0]:raise ValueError('conflict')
         old=decode(data)
         new=decode(local)
-        keys={'decisions':1,'scan70':1,'trials70':2,'lock70':1,'zones80':3}
+        keys={'decisions':1,'scan70':1,'trials70':2,'lock70':1,'zones80':3,'test90':1}
         for tab,n in keys.items():
             def key(r):return (r[0],r[1],r[3]) if tab=='zones80' else tuple(r[:n])
             if not set(map(key,old[tab])).issubset(set(map(key,new[tab]))):raise ValueError('rollback')
